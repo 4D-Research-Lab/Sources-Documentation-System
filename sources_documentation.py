@@ -947,17 +947,45 @@ class HIST_OT_BatchExport(Operator):
     # Internal helpers
     # ------------------------------------------------------------------
 
+    def _collect_layer_collections(self, layer_coll, result=None):
+        """Recursively collect all layer collections with whether they have visible mesh descendants."""
+        if result is None:
+            result = []
+        for lc in layer_coll.children:
+            has_visible_mesh = any(
+                obj.type == 'MESH' and not obj.hide_get()
+                for obj in lc.collection.all_objects
+            )
+            result.append((lc, has_visible_mesh))
+            self._collect_layer_collections(lc, result)
+        return result
+
     def _do_export(self, filepath, settings, use_selection):
         """Run the Blender glTF exporter. export_extras=False — we inject ourselves."""
-        bpy.ops.export_scene.gltf(
-            filepath=filepath,
-            use_selection=use_selection,
-            export_format=settings.file_format,
-            export_extras=False,
-            export_apply=settings.apply_modifiers,
-            export_hierarchy_full_collections=settings.export_collections,
-            export_materials="EXPORT" if settings.export_textures else "NONE",
-        )
+        vl = bpy.context.view_layer
+        lc_states = self._collect_layer_collections(vl.layer_collection)
+
+        # Temporarily exclude collections with no visible meshes
+        for lc, has_content in lc_states:
+            if not has_content:
+                lc.exclude = True
+
+        try:
+            bpy.ops.export_scene.gltf(
+                filepath=filepath,
+                use_selection=use_selection,
+                use_visible=True,
+                export_format=settings.file_format,
+                export_extras=False,
+                export_apply=settings.apply_modifiers,
+                export_hierarchy_full_collections=settings.export_collections,
+                export_materials="EXPORT" if settings.export_textures else "NONE",
+            )
+        finally:
+            # Always restore original states
+            for lc, has_content in lc_states:
+                if not has_content:
+                    lc.exclude = False
 
     def _inject(self, filepath, candidates, library, fmt):
         """Build extras for each candidate and inject into the exported file."""
