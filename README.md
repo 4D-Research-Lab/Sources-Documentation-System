@@ -50,7 +50,7 @@ Export metadata is stored in the glTF `asset.extras.hist` object. Source referen
 
 ## Data from other add-ons
 
-This add-on does not create or edit the following data. It only reads it from Blender custom properties at export and writes it to the file unchanged.
+This add-on adds the following metadata to the export. Their presence and value relies on separate addons.
 
 | Data | Set by | Read from | Exported as |
 |---|---|---|---|
@@ -58,10 +58,6 @@ This add-on does not create or edit the following data. It only reads it from Bl
 | Georeference | Blender GIS | Scene properties `SRID`, `crs x`, `crs y` | `asset.extras.hist.georeference.srid` / `.crs_x` / `.crs_y` |
 
 If a property is missing, that value is simply left out.
-
-### Georeference
-
-The scene properties are passed on unchanged. No CRS is assumed and no coordinates are transformed. If none of the three properties are present, there is no `georeference` block. If only some are present, the export reports a warning.
 
 ## Version
 
