@@ -3,7 +3,7 @@
 bl_info = {
     "name": "Historical Source Documentation",
     "author": "Tijm Lanjouw/Claude Sonnet 4.6",
-    "version": (2, 5, 1),
+    "version": (2, 5, 3),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar > Hist. Sources",
     "description": "Document historical sources for architectural reconstruction",
@@ -12,7 +12,7 @@ bl_info = {
 }
 
 # GitHub repository of this add-on. Written into every exported file
-# (asset.extras.hist.exporter_addon_url). If left empty the field is omitted.
+# (asset.extras.reconstruction.exporter_addon_url). If left empty the field is omitted.
 EXPORTER_ADDON_URL = "https://github.com/4D-Research-Lab/Sources-Documentation-System"
 
 import bpy
@@ -100,15 +100,26 @@ RELIABILITY_ICONS = {
 EXPORTABLE_TYPES = {"MESH", "CURVE", "SURFACE", "META", "FONT", "GREASEPENCIL"}
 
 # Namespace used in the glTF extras (asset, root and nodes)
-EXTRAS_NS = "hist"
+EXTRAS_NS = "reconstruction"
 
-# Value of extras.hist.kind on the nodes that represent collections
+# Value of extras.reconstruction.kind on the nodes that represent collections
 COLLECTION_KIND = "collection"
 
-# Version of the *data layout* of the "hist" extras (not the add-on version).
-# Increase it only when the structure changes in a way that breaks readers,
-# e.g. renaming/moving keys such as refs, sources or uncertainty.
-HIST_SCHEMA_VERSION = 1
+# Version of the *data layout* of the "reconstruction" extras (not the add-on
+# version). Increase it only when the structure changes in a way that breaks
+# readers, e.g. renaming/moving keys such as refs, sources or uncertainty.
+#
+#   1 — namespace key was "hist"
+#   2 — namespace key renamed to "reconstruction" (layout otherwise unchanged)
+EXTRAS_SCHEMA_VERSION = 2
+
+# Georeference written by the Blender GIS add-on as custom properties on the
+# scene. (key in asset.extras.reconstruction.georeference, scene custom property name)
+GEOREF_PROPS = (
+    ("srid",  "SRID"),
+    ("crs_x", "crs x"),
+    ("crs_y", "crs y"),
+)
 
 CSV_HEADER = [
     "source_id", "title", "source_type", "date", "toponym",
@@ -334,29 +345,42 @@ def _import_rows_into_library(lib, rows, skip_duplicates):
 # Extras (normalized layout)
 # ---------------------------------------------------------------------------
 #
-#   asset (top of the file):
-#       gltf["asset"]["extras"]["hist"] = {
-#           "schema": 1,
+#   Order of the glTF root: "asset" (general info), then "extras" (source
+#   library), then everything else (scenes, nodes, meshes, ...).
+#
+#   asset (very top of the file):
+#       gltf["asset"]["extras"]["reconstruction"] = {
+#           "schema": 2,
 #           "creator": "...", "organisation": "...",
 #           "exported": "...", "blend_file": "...",
-#           "exporter_addon_name": "...", "exporter_addon_version": "2.5.1",
+#           "georeference": { "srid": ..., "crs_x": ..., "crs_y": ... },
+#                                             # Blender GIS scene properties
+#                                             # "SRID", "crs x", "crs y";
+#                                             # only the ones that are present
+#           "exporter_addon_name": "...", "exporter_addon_version": "2.5.3",
 #           "exporter_addon_url": "https://github.com/..."
 #       }                                     # empty values are omitted
-#   root (source library, stored once per file):
-#       gltf["extras"]["hist"] = {
+#   root extras (directly after asset; source library, stored once per file):
+#       gltf["extras"]["reconstruction"] = {
 #           "sources": { "<source_id>": { title, type, date, toponym,
 #                        repository, inventory_nr, url, reliability,
 #                        description, notes } }
 #       }
 #   object node:
-#       node["extras"]["hist"] = {
+#       node["extras"]["reconstruction"] = {
 #           "refs": [ { "id": "<source_id>", "part": "..." } ],
 #           "uncertainty": { "index": 2, "label": "..." }
 #       }
 #   collection node (first entries of "nodes", highest collections first):
-#       node["extras"]["hist"] = { "kind": "collection" }
+#       node["extras"]["reconstruction"] = { "kind": "collection" }
 #
 # Only sources referenced by the exported objects are written.
+#
+# Schema history:
+#   1 — namespace key was "hist" (same layout as above otherwise)
+#   2 — namespace key renamed to "reconstruction"
+# Readers should check asset.extras.reconstruction.schema (or, for schema 1
+# files, asset.extras.hist.schema) to choose the right key.
 # ---------------------------------------------------------------------------
 
 def _is_empty(value):
@@ -377,6 +401,30 @@ def _to_jsonable(value):
 def _custom_prop(obj, key):
     return _to_jsonable(obj.get(key))
 
+def _georef_value(value):
+    """JSON-safe scalar, or None if the property is missing/empty/unusable."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return value if math.isfinite(value) else None   # NaN/inf are not valid JSON
+    if isinstance(value, str):
+        return value.strip() or None
+    return None
+
+def get_georeference(scene):
+    """
+    Read the Blender GIS georeference from the scene's custom properties
+    (see GEOREF_PROPS). Returns only the entries that are present, {} if none.
+    Values are passed through unchanged: no CRS is assumed and no coordinates
+    are transformed or interpreted.
+    """
+    geo = {}
+    for key, prop in GEOREF_PROPS:
+        value = _georef_value(scene.get(prop))
+        if value is not None:
+            geo[key] = value
+    return geo
+
 def source_record(src):
     """One library source as a compact dict (empty fields omitted)."""
     return _clean({
@@ -392,39 +440,40 @@ def source_record(src):
         "notes":        src.notes,
     })
 
-def build_hist_node_extras(obj):
+def build_node_extras(obj):
     """References + uncertainty for one object (no source copies)."""
-    hist = {}
+    data = {}
     refs = [
         _clean({"id": ref.source_id, "part": ref.part_note})
         for ref in obj.hist_source_refs.refs
     ]
     if refs:
-        hist["refs"] = refs
+        data["refs"] = refs
     uncertainty = _clean({
         "index": _custom_prop(obj, "uncertainty_index"),
         "label": _custom_prop(obj, "uncertainty_label"),
     })
     if uncertainty:
-        hist["uncertainty"] = uncertainty
-    return {EXTRAS_NS: hist} if hist else {}
+        data["uncertainty"] = uncertainty
+    return {EXTRAS_NS: data} if data else {}
 
-def build_asset_hist_extras(settings):
+def build_asset_extras(settings, scene):
     """General file information. Goes into asset.extras, i.e. the top of the file."""
     blend_name = os.path.basename(bpy.data.filepath)
-    hist = _clean({
-        "schema":                 HIST_SCHEMA_VERSION,
+    data = _clean({
+        "schema":                 EXTRAS_SCHEMA_VERSION,
         "creator":                settings.creator.strip(),
         "organisation":           settings.organisation.strip(),
         "exported":               datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
         "blend_file":             blend_name,
+        "georeference":           get_georeference(scene) or None,   # omitted if no GIS data
         "exporter_addon_name":    bl_info["name"],
         "exporter_addon_version": ".".join(str(n) for n in bl_info["version"]),
         "exporter_addon_url":     EXPORTER_ADDON_URL.strip(),
     })
-    return {EXTRAS_NS: hist}
+    return {EXTRAS_NS: data}
 
-def build_root_hist_extras(objs, library):
+def build_root_extras(objs, library):
     """Source library: each source referenced by the exported objects, stored once."""
     by_id = {s.source_id: s for s in library.sources}
     sources = {}
@@ -438,7 +487,7 @@ def build_root_hist_extras(objs, library):
                 sources[sid] = source_record(src)
     return {EXTRAS_NS: {"sources": sources}}
 
-def build_export_payload(objs, library, settings):
+def build_export_payload(objs, library, settings, scene):
     """
     Return (extras_by_name, file_extras).
       extras_by_name — { blender_object_name: node_extras_dict }
@@ -447,12 +496,12 @@ def build_export_payload(objs, library, settings):
     """
     extras_by_name = {}
     for obj in objs:
-        extras = build_hist_node_extras(obj)
+        extras = build_node_extras(obj)
         if extras:
             extras_by_name[obj.name] = extras
     file_extras = {
-        "asset": build_asset_hist_extras(settings),
-        "root":  build_root_hist_extras(objs, library),
+        "asset": build_asset_extras(settings, scene),
+        "root":  build_root_extras(objs, library),
     }
     return extras_by_name, file_extras
 
@@ -462,11 +511,13 @@ def build_export_payload(objs, library, settings):
 #
 # After Blender has written the file, this add-on patches the glTF JSON:
 #   1. node extras (references + uncertainty) on mesh nodes, matched by name
-#   2. asset.extras and root extras
+#   2. asset.extras (general info incl. georeference) and root extras (source library)
 #   3. the collection hierarchy: one empty node per used collection, tagged
-#      extras.hist.kind = "collection", written at the START of "nodes"
+#      extras.reconstruction.kind = "collection", written at the START of "nodes"
 #      (highest collections first), with the exported object nodes moved
 #      underneath them
+#   4. key order of the root: "asset" and "extras" are moved to the front, so
+#      the general info and the source library are the first things in the file
 #
 # GLB format (little-endian):
 #   12 bytes — file header  (magic 0x46546C67, version 2, total length)
@@ -580,10 +631,20 @@ def _apply_collection_tree(gltf, tree):
     scene["nodes"] = [b["index"] for b in resolved] + [i + offset for i in remaining_roots]
     return len(order)
 
+def _move_keys_to_front(gltf, keys):
+    """Reorder the root of the glTF so the given keys come first (in that order)."""
+    ordered = {k: gltf[k] for k in keys if k in gltf}
+    for key, value in gltf.items():
+        if key not in ordered:
+            ordered[key] = value
+    gltf.clear()
+    gltf.update(ordered)
+
 def _patch_gltf(gltf, extras_by_name, file_extras, collection_tree):
     """
     Merge extras into matching mesh nodes, asset.extras and the root extras,
-    then build the collection hierarchy. Returns the number of nodes patched.
+    build the collection hierarchy and put "asset" and "extras" at the top of
+    the file. Returns the number of nodes patched.
     """
     injected = 0
     for node in gltf.get("nodes", []):
@@ -603,6 +664,7 @@ def _patch_gltf(gltf, extras_by_name, file_extras, collection_tree):
             gltf.setdefault("extras", {}).update(root_extras)
 
     _apply_collection_tree(gltf, collection_tree)
+    _move_keys_to_front(gltf, ("asset", "extras"))
     return injected
 
 # A JSON array consisting only of numbers, e.g. "[\n  0.0,\n  1.5,\n  -2\n]"
@@ -741,10 +803,10 @@ class HistExportSettings(PropertyGroup):
                             default="export")
     active_collection_index: IntProperty(name="Active Collection Row", default=0)
     creator:            StringProperty(name="Creator",
-                            description="Creator of the model. Written to asset.extras.hist.creator",
+                            description="Creator of the model. Written to asset.extras.reconstruction.creator",
                             default="")
     organisation:       StringProperty(name="Organisation",
-                            description="Organisation of the creator. Written to asset.extras.hist.organisation",
+                            description="Organisation of the creator. Written to asset.extras.reconstruction.organisation",
                             default="")
     export_textures:    BoolProperty(name="Include Textures", default=True)
     apply_modifiers:    BoolProperty(name="Apply Modifiers",
@@ -1472,9 +1534,9 @@ class HIST_OT_BatchExport(Operator):
 
         bpy.ops.export_scene.gltf(**kwargs)
 
-    def _inject(self, filepath, objs, roots, library, settings):
+    def _inject(self, filepath, objs, roots, library, settings, scene):
         """Add extras and the collection hierarchy to the exported file."""
-        extras_by_name, file_extras = build_export_payload(objs, library, settings)
+        extras_by_name, file_extras = build_export_payload(objs, library, settings, scene)
         tree = build_collection_tree(roots, {o.name for o in objs})
         try:
             return inject_extras_into_file(
@@ -1498,6 +1560,16 @@ class HIST_OT_BatchExport(Operator):
                 f"{len(mirrored)} object(s) have negative/mirrored scale, which can cause "
                 f"normal or shadow issues in viewers. Consider applying scale (Ctrl+A): "
                 f"{shown}{more}",
+            )
+
+    def _warn_incomplete_georeference(self, scene):
+        """Warn when only some of the Blender GIS scene properties are usable."""
+        georef  = get_georeference(scene)
+        missing = [prop for key, prop in GEOREF_PROPS if key not in georef]
+        if georef and missing:
+            self.report(
+                {"WARNING"},
+                f"Georeference incomplete, not written: {', '.join(missing)}",
             )
 
     # ------------------------------------------------------------------
@@ -1524,6 +1596,7 @@ class HIST_OT_BatchExport(Operator):
             for o in objs:
                 all_objs[o.name] = o
         self._warn_mirrored(list(all_objs.values()))
+        self._warn_incomplete_georeference(context.scene)
 
         lib                = get_library(context)
         ext                = file_extension_for_format(settings.file_format)
@@ -1538,7 +1611,7 @@ class HIST_OT_BatchExport(Operator):
                 try:
                     self._select_only(view_layer, objs)
                     self._do_export(filepath, settings)
-                    self._inject(filepath, objs, roots, lib, settings)
+                    self._inject(filepath, objs, roots, lib, settings, context.scene)
                     exported.append(label)
                 except Exception as e:
                     failed.append(label)
