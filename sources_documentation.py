@@ -3,7 +3,7 @@
 bl_info = {
     "name": "Historical Source Documentation",
     "author": "Tijm Lanjouw/Claude Sonnet 4.6",
-    "version": (2, 3, 0),
+    "version": (2, 4, 0),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar > Hist. Sources",
     "description": "Document historical sources for architectural reconstruction",
@@ -54,19 +54,16 @@ EXPORT_FORMAT = [
     ("GLTF_EMBEDDED", "GLTF Embedded", "Single .gltf with embedded data"),
 ]
 
-EXPORT_SCOPE = [
-    ("ALL",             "All Objects",           "Export every object in the scene"),
-    ("SELECTED",        "Selected Objects",       "Export each selected object as a separate file"),
-    ("SELECTED_SINGLE", "Selected — Single File", "Export all selected objects into one file"),
+EXPORT_TARGET = [
+    ("OBJECTS",     "Selected Objects",     "Export the objects currently selected in the viewport"),
+    ("COLLECTIONS", "Selected Collections", "Export the collections ticked in the list below, "
+                                            "including nested collections and all their objects"),
 ]
 
-EXTRAS_LAYOUT = [
-    ("NORMALIZED", "Normalized (recommended)",
-     "Source records stored once in root extras (extras.hist.sources); nodes only hold "
-     "references (extras.hist.refs) and uncertainty. Smaller and easier to read"),
-    ("LEGACY",     "Legacy (per-node copies)",
-     "Previous layout: full source records copied onto every node as "
-     "extras.historical_sources, plus flat uncertainty_index / uncertainty_label"),
+OUTPUT_MODE = [
+    ("SINGLE",   "All in Single File", "Write everything into one file"),
+    ("SEPARATE", "Separate Files",     "One file per object (Selected Objects) "
+                                       "or one file per collection (Selected Collections)"),
 ]
 
 SORT_OPTIONS = [
@@ -94,10 +91,10 @@ RELIABILITY_ICONS = {
     "LOW":    "KEYTYPE_JITTER_VEC",
 }
 
-# Legacy extras key (per-node full copies)
-EXTRAS_KEY = "historical_sources"
+# Object types that can be linked to sources and exported
+EXPORTABLE_TYPES = {"MESH", "CURVE", "SURFACE", "META", "FONT", "GREASEPENCIL"}
 
-# Namespace used by the normalized layout (root extras + node extras)
+# Namespace used in the glTF extras (root + nodes)
 EXTRAS_NS = "hist"
 HIST_SCHEMA_VERSION = 1
 
@@ -189,6 +186,25 @@ def filters_active(lib):
         lib.filter_reliability          != "ALL"
     )
 
+def collection_hierarchy(scene):
+    """
+    Depth-first list of (collection, depth) for every collection reachable from
+    the scene's master collection. Each collection appears once, directly
+    below its (first) parent, so the list mirrors the Outliner.
+    """
+    result, seen = [], set()
+
+    def walk(coll, depth):
+        for child in coll.children:
+            if child.name in seen:
+                continue
+            seen.add(child.name)
+            result.append((child, depth))
+            walk(child, depth + 1)
+
+    walk(scene.collection, 0)
+    return result
+
 # ---------------------------------------------------------------------------
 # Shared helpers
 # ---------------------------------------------------------------------------
@@ -237,14 +253,11 @@ def _import_rows_into_library(lib, rows, skip_duplicates):
     return added, skipped
 
 # ---------------------------------------------------------------------------
-# Extras helpers
+# Extras (normalized layout)
 # ---------------------------------------------------------------------------
 #
-# Two layouts are supported (selectable in the Export panel):
-#
-# NORMALIZED (default)
 #   root:  gltf["extras"]["hist"] = {
-#              "schema": 1, "addon_version": "2.3.0", "exported": "...",
+#              "schema": 1, "addon_version": "2.4.0", "exported": "...",
 #              "blend_file": "...",
 #              "sources": { "<source_id>": { title, type, date, toponym,
 #                           repository, inventory_nr, url, reliability,
@@ -254,12 +267,9 @@ def _import_rows_into_library(lib, rows, skip_duplicates):
 #              "refs": [ { "id": "<source_id>", "part": "..." } ],
 #              "uncertainty": { "index": 2, "label": "..." }
 #          }
-#   Each source is stored once; only sources referenced by exported
-#   objects are written.
 #
-# LEGACY
-#   node["extras"]["historical_sources"] = [ full source record + part_note ]
-#   node["extras"]["uncertainty_index"], node["extras"]["uncertainty_label"]
+# Each source is stored once per file; only sources referenced by the
+# exported objects are written.
 # ---------------------------------------------------------------------------
 
 def _is_empty(value):
@@ -280,44 +290,6 @@ def _to_jsonable(value):
 def _custom_prop(obj, key):
     return _to_jsonable(obj.get(key))
 
-# --- Legacy layout ----------------------------------------------------------
-
-def sources_to_dict_for_export(obj, library):
-    result = []
-    for ref, src in resolve_object_sources(obj, library):
-        entry = {"source_id": ref.source_id, "part_note": ref.part_note}
-        if src:
-            entry.update({
-                "title":        src.title,
-                "source_type":  src.source_type,
-                "date":         src.date,
-                "toponym":      src.toponym,
-                "repository":   src.repository,
-                "inventory_nr": src.inventory_nr,
-                "url":          src.url,
-                "reliability":  src.reliability,
-                "description":  src.description,
-                "notes":        src.notes,
-            })
-        result.append(entry)
-    return result
-
-def build_extras_for_object(obj, library):
-    """Legacy layout: full source copies on every node (kept for old viewers)."""
-    extras = {}
-    sources = sources_to_dict_for_export(obj, library)
-    if sources:
-        extras[EXTRAS_KEY] = sources
-    uncertainty_index = _custom_prop(obj, "uncertainty_index")
-    uncertainty_label = _custom_prop(obj, "uncertainty_label")
-    if uncertainty_index is not None:
-        extras["uncertainty_index"] = uncertainty_index
-    if uncertainty_label is not None:
-        extras["uncertainty_label"] = uncertainty_label
-    return extras
-
-# --- Normalized layout ------------------------------------------------------
-
 def source_record(src):
     """One library source as a compact dict (empty fields omitted)."""
     return _clean({
@@ -334,7 +306,7 @@ def source_record(src):
     })
 
 def build_hist_node_extras(obj):
-    """Normalized layout: references + uncertainty only (no source copies)."""
+    """References + uncertainty for one object (no source copies)."""
     hist = {}
     refs = [
         _clean({"id": ref.source_id, "part": ref.part_note})
@@ -351,7 +323,7 @@ def build_hist_node_extras(obj):
     return {EXTRAS_NS: hist} if hist else {}
 
 def build_root_hist_extras(objs, library):
-    """Normalized layout: file-level provenance + each referenced source once."""
+    """File-level provenance + each referenced source stored once."""
     by_id = {s.source_id: s for s in library.sources}
     sources = {}
     for obj in objs:
@@ -374,34 +346,22 @@ def build_root_hist_extras(objs, library):
     hist["sources"] = sources
     return {EXTRAS_NS: hist}
 
-def build_export_payload(candidates, library, layout):
+def build_export_payload(objs, library):
     """
     Return (extras_by_name, root_extras).
       extras_by_name — { blender_object_name: node_extras_dict }
-      root_extras    — dict merged into gltf["extras"], or None (legacy layout)
+      root_extras    — dict merged into gltf["extras"]
     """
     extras_by_name = {}
-    if layout == "LEGACY":
-        for obj in candidates:
-            extras = build_extras_for_object(obj, library)
-            if extras:
-                extras_by_name[obj.name] = extras
-        return extras_by_name, None
-
-    for obj in candidates:
+    for obj in objs:
         extras = build_hist_node_extras(obj)
         if extras:
             extras_by_name[obj.name] = extras
-    return extras_by_name, build_root_hist_extras(candidates, library)
+    return extras_by_name, build_root_hist_extras(objs, library)
 
 # ---------------------------------------------------------------------------
 # Post-export injection — GLB (binary) and GLTF (plain JSON)
 # ---------------------------------------------------------------------------
-#
-# Both injectors receive:
-#   filepath       — path to the exported file
-#   extras_by_name — { blender_object_name: extras_dict }
-#   root_extras    — dict merged into the glTF root "extras" (or None)
 #
 # Node extras are merged only into nodes that carry a "mesh" (so an empty
 # collection node that happens to share a name with an object is skipped).
@@ -512,9 +472,8 @@ def inject_extras_into_file(filepath, fmt, extras_by_name, root_extras=None):
     """Route to the correct injector based on export format."""
     if fmt == "GLB":
         return inject_extras_into_glb(filepath, extras_by_name, root_extras)
-    else:
-        # GLTF_SEPARATE and GLTF_EMBEDDED both produce a plain .gltf JSON file
-        return inject_extras_into_gltf(filepath, extras_by_name, root_extras)
+    # GLTF_SEPARATE and GLTF_EMBEDDED both produce a plain .gltf JSON file
+    return inject_extras_into_gltf(filepath, extras_by_name, root_extras)
 
 # ---------------------------------------------------------------------------
 # Data model
@@ -567,8 +526,13 @@ class ObjectSourceRefs(PropertyGroup):
 class HistExportSettings(PropertyGroup):
     directory:          StringProperty(name="Export Directory", default="//exports/")
     file_format:        EnumProperty(name="Format", items=EXPORT_FORMAT, default="GLB")
-    export_scope:       EnumProperty(name="Scope",  items=EXPORT_SCOPE,  default="ALL")
-    export_textures:    BoolProperty(name="Include Textures",        default=True)
+    export_target:      EnumProperty(name="Export", items=EXPORT_TARGET, default="OBJECTS")
+    output_mode:        EnumProperty(name="Output", items=OUTPUT_MODE,   default="SEPARATE")
+    export_filename:    StringProperty(name="File Name",
+                            description="File name for single-file export (without extension)",
+                            default="export")
+    active_collection_index: IntProperty(name="Active Collection Row", default=0)
+    export_textures:    BoolProperty(name="Include Textures", default=True)
     apply_modifiers:    BoolProperty(name="Apply Modifiers",
                             description="Apply modifiers to exported meshes", default=False)
     export_collections: BoolProperty(name="Full Collection Hierarchy",
@@ -579,10 +543,6 @@ class HistExportSettings(PropertyGroup):
                                          "(e.g. leftover 'fbx_temp.001') from appearing in the "
                                          "glTF 'scenes' array"),
                             default=True)
-    extras_layout:      EnumProperty(name="Extras Layout", items=EXTRAS_LAYOUT, default="NORMALIZED")
-    export_filename:    StringProperty(name="File Name",
-                            description="File name for single-file export (without extension)",
-                            default="export")
 
 class HistImportSettings(PropertyGroup):
     filepath: StringProperty(name="File",
@@ -649,6 +609,48 @@ class HIST_UL_ObjectRefList(UIList):
             layout.alignment = "CENTER"
             layout.label(text="",
                 icon=SOURCE_TYPE_ICONS.get(src.source_type, "QUESTION") if src else "ERROR")
+
+# Depth of each collection in the export list (filled by filter_items, read by draw_item)
+_COLLECTION_DEPTHS = {}
+
+class HIST_UL_CollectionList(UIList):
+    """
+    Lists the scene's collections in Outliner order (children indented below
+    their parent), each with a checkbox. The underlying data is bpy.data.collections;
+    filter_items hides collections that are not part of the current scene and
+    reorders the rest depth-first.
+    """
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname):
+        depth = _COLLECTION_DEPTHS.get(item.name, 0)
+        row   = layout.row(align=True)
+        if depth:
+            row.separator(factor=depth * 1.5)
+        row.prop(item, "hist_export_select", text="")
+        row.label(text=item.name, icon="OUTLINER_COLLECTION")
+        row.label(text=str(len(item.all_objects)))
+
+    def filter_items(self, context, data, propname):
+        items = getattr(data, propname)
+        index_by_name = {c.name: i for i, c in enumerate(items)}
+
+        _COLLECTION_DEPTHS.clear()
+        flags = [0] * len(items)
+        order = []                      # original indices in display order
+        for coll, depth in collection_hierarchy(context.scene):
+            idx = index_by_name.get(coll.name)
+            if idx is None:
+                continue
+            flags[idx] = self.bitflag_filter_item
+            _COLLECTION_DEPTHS[coll.name] = depth
+            order.append(idx)
+
+        placed = set(order)
+        order.extend(i for i in range(len(items)) if i not in placed)
+
+        neworder = [0] * len(items)     # neworder[original_index] = display position
+        for new_pos, old_idx in enumerate(order):
+            neworder[old_idx] = new_pos
+        return flags, neworder
 
 # ---------------------------------------------------------------------------
 # Operators — filter clear
@@ -910,8 +912,7 @@ class HIST_OT_LinkToSelected(Operator):
             self.report({"WARNING"}, "No sources in library.")
             return {"CANCELLED"}
         src     = lib.sources[lib.active_index]
-        targets = [o for o in context.selected_objects
-                   if o.type in {"MESH", "CURVE", "SURFACE", "META", "FONT", "GREASEPENCIL"}]
+        targets = [o for o in context.selected_objects if o.type in EXPORTABLE_TYPES]
         if not targets:
             self.report({"WARNING"}, "No valid objects selected.")
             return {"CANCELLED"}
@@ -1021,7 +1022,7 @@ class HIST_OT_ImportSources(Operator):
         return {"FINISHED"}
 
 # ---------------------------------------------------------------------------
-# Operators — Export directory browser
+# Operators — Export directory browser + collection selection
 # ---------------------------------------------------------------------------
 
 class HIST_OT_BrowseExportDir(Operator):
@@ -1041,8 +1042,20 @@ class HIST_OT_BrowseExportDir(Operator):
         context.scene.hist_export_settings.directory = self.directory
         return {"FINISHED"}
 
+class HIST_OT_SelectExportCollections(Operator):
+    bl_idname      = "hist.select_export_collections"
+    bl_label       = "Select Export Collections"
+    bl_description = "Tick or untick all collections in the export list"
+
+    action: EnumProperty(items=[("ALL", "All", ""), ("NONE", "None", "")], default="ALL")
+
+    def execute(self, context):
+        for coll, _depth in collection_hierarchy(context.scene):
+            coll.hist_export_select = (self.action == "ALL")
+        return {"FINISHED"}
+
 # ---------------------------------------------------------------------------
-# Operators — glTF batch export + text report
+# Operators — text report
 # ---------------------------------------------------------------------------
 
 class HIST_OT_ExportReport(Operator):
@@ -1087,6 +1100,24 @@ class HIST_OT_ExportReport(Operator):
         self.report({"INFO"}, f"Report written to Text Editor: '{name}'")
         return {"FINISHED"}
 
+# ---------------------------------------------------------------------------
+# Operator — glTF export (selected objects / selected collections)
+# ---------------------------------------------------------------------------
+#
+# Every export is a list of "jobs": (label, file stem, [objects]).
+#
+#   Selected Objects     + Single file    -> 1 job  : all selected objects
+#   Selected Objects     + Separate files -> N jobs : one per selected object
+#   Selected Collections + Single file    -> 1 job  : all objects in the ticked
+#                                                      collections (incl. nested)
+#   Selected Collections + Separate files -> N jobs : one per ticked collection
+#                                                      (incl. nested)
+#
+# For each job the objects are selected, then the Blender glTF exporter runs
+# with use_selection=True and "Full Collection Hierarchy", which keeps the
+# collection structure as empty nodes. Source extras are injected afterwards.
+# ---------------------------------------------------------------------------
+
 def _gltf_exporter_has_property(prop_name):
     """True if the installed Blender glTF exporter supports the given option."""
     try:
@@ -1094,45 +1125,132 @@ def _gltf_exporter_has_property(prop_name):
     except Exception:
         return False
 
+def _all_layer_collections(layer_coll, result=None):
+    if result is None:
+        result = []
+    for lc in layer_coll.children:
+        result.append(lc)
+        _all_layer_collections(lc, result)
+    return result
+
 class HIST_OT_BatchExport(Operator):
     bl_idname      = "hist.batch_export"
-    bl_label       = "Batch Export glTF / GLB"
+    bl_label       = "Export glTF / GLB"
     bl_description = (
-        "Export objects as glTF/GLB with historical sources injected into "
-        "extras (root-level source library + per-node references, or the "
-        "legacy per-node layout). Works for GLB, GLTF, and GLTF Embedded."
+        "Export the selected objects or ticked collections as glTF/GLB, in a single "
+        "file or separate files, with historical sources written to the extras"
     )
 
     # ------------------------------------------------------------------
-    # Internal helpers
+    # Job building
     # ------------------------------------------------------------------
 
-    def _collect_layer_collections(self, layer_coll, result=None):
-        """Recursively collect all layer collections with whether they have visible mesh descendants."""
-        if result is None:
-            result = []
-        for lc in layer_coll.children:
-            has_visible_mesh = any(
-                obj.type == 'MESH' and not obj.hide_get()
-                for obj in lc.collection.all_objects
-            )
-            result.append((lc, has_visible_mesh))
-            self._collect_layer_collections(lc, result)
-        return result
+    @staticmethod
+    def _is_exportable(view_layer, obj):
+        return (
+            obj.type in EXPORTABLE_TYPES
+            and obj.name in view_layer.objects
+            and obj.visible_get(view_layer=view_layer)
+        )
 
-    def _do_export(self, filepath, settings, use_selection):
-        """Run the Blender glTF exporter. export_extras=False — we inject ourselves."""
-        vl = bpy.context.view_layer
-        lc_states = self._collect_layer_collections(vl.layer_collection)
+    def _build_jobs(self, context, settings):
+        vl       = context.view_layer
+        separate = settings.output_mode == "SEPARATE"
+        jobs     = []
 
-        # Temporarily exclude collections with no visible meshes
-        for lc, has_content in lc_states:
-            if not has_content:
+        if settings.export_target == "OBJECTS":
+            objs = [o for o in context.selected_objects if self._is_exportable(vl, o)]
+            if not objs:
+                return jobs
+            if separate:
+                jobs = [(o.name, bpy.path.clean_name(o.name), [o]) for o in objs]
+            else:
+                jobs = [("selection", self._single_stem(settings), objs)]
+            return jobs
+
+        # --- Collections ---
+        colls = [c for c, _d in collection_hierarchy(context.scene) if c.hist_export_select]
+        if not colls:
+            return jobs
+
+        def objects_of(coll):
+            return [o for o in coll.all_objects if self._is_exportable(vl, o)]
+
+        if separate:
+            for coll in colls:
+                objs = objects_of(coll)
+                if objs:
+                    jobs.append((coll.name, bpy.path.clean_name(coll.name), objs))
+                else:
+                    self.report({"WARNING"}, f"Collection '{coll.name}' has no exportable visible objects; skipped.")
+        else:
+            merged = {}                      # de-duplicate objects shared by nested selections
+            for coll in colls:
+                for o in objects_of(coll):
+                    merged[o.name] = o
+            if merged:
+                jobs = [("collections", self._single_stem(settings), list(merged.values()))]
+        return jobs
+
+    @staticmethod
+    def _single_stem(settings):
+        name = os.path.basename(settings.export_filename.strip()) or "export"
+        return name
+
+    # ------------------------------------------------------------------
+    # Selection helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _select_only(view_layer, objs):
+        for o in view_layer.objects:
+            if o.select_get(view_layer=view_layer):
+                o.select_set(False, view_layer=view_layer)
+        for o in objs:
+            try:
+                o.select_set(True, view_layer=view_layer)
+            except RuntimeError:
+                pass
+        view_layer.objects.active = objs[0]
+
+    @staticmethod
+    def _restore_selection(view_layer, selection, active):
+        for o in view_layer.objects:
+            if o.select_get(view_layer=view_layer):
+                o.select_set(False, view_layer=view_layer)
+        for o in selection:
+            try:
+                o.select_set(True, view_layer=view_layer)
+            except (RuntimeError, ReferenceError):
+                pass
+        try:
+            view_layer.objects.active = active      # also restores "no active object"
+        except (RuntimeError, ReferenceError):
+            pass
+
+    # ------------------------------------------------------------------
+    # Export of one job
+    # ------------------------------------------------------------------
+
+    def _do_export(self, filepath, settings, objs):
+        """Run the glTF exporter for the currently selected objects (export_extras=False)."""
+        vl           = bpy.context.view_layer
+        export_names = {o.name for o in objs}
+
+        # Temporarily exclude layer collections that contain none of the objects
+        # to export, so they don't show up as empty nodes. Only touch collections
+        # that are currently included, and restore exactly those afterwards.
+        changed = []
+        for lc in _all_layer_collections(vl.layer_collection):
+            if lc.exclude:
+                continue
+            if not any(o.name in export_names for o in lc.collection.all_objects):
                 lc.exclude = True
+                changed.append(lc)
 
         kwargs = dict(
             filepath=filepath,
-            use_selection=use_selection,
+            use_selection=True,
             use_visible=True,
             export_format=settings.file_format,
             export_extras=False,
@@ -1141,25 +1259,18 @@ class HIST_OT_BatchExport(Operator):
             export_materials="EXPORT" if settings.export_textures else "NONE",
         )
         # Keep unrelated scenes (e.g. leftover "fbx_temp.001") out of glTF "scenes".
-        # Option only exists in newer glTF exporters, so check before passing it.
         if settings.active_scene_only and _gltf_exporter_has_property("use_active_scene"):
             kwargs["use_active_scene"] = True
 
         try:
             bpy.ops.export_scene.gltf(**kwargs)
         finally:
-            # Always restore original states
-            for lc, has_content in lc_states:
-                if not has_content:
-                    lc.exclude = False
+            for lc in changed:
+                lc.exclude = False
 
-    def _inject(self, filepath, candidates, library, settings):
-        """Build extras for the candidates and inject them into the exported file."""
-        extras_by_name, root_extras = build_export_payload(
-            candidates, library, settings.extras_layout
-        )
-        if not extras_by_name and not root_extras:
-            return 0
+    def _inject(self, filepath, objs, library, settings):
+        """Build extras for the exported objects and inject them into the file."""
+        extras_by_name, root_extras = build_export_payload(objs, library)
         try:
             return inject_extras_into_file(
                 filepath, settings.file_format, extras_by_name, root_extras
@@ -1168,13 +1279,12 @@ class HIST_OT_BatchExport(Operator):
             self.report({"WARNING"}, f"Injection failed for '{filepath}': {e}")
             return 0
 
-    def _warn_mirrored(self, candidates):
+    def _warn_mirrored(self, objs):
         """
         Warn about objects with a negative world-matrix determinant (mirrored,
-        e.g. scale -1,-1,-1). These can produce flipped normals / shadow problems
-        in viewers. Not changed automatically — apply scale (Ctrl+A) manually.
+        e.g. scale -1,-1,-1). Not changed automatically — apply scale (Ctrl+A).
         """
-        mirrored = [o.name for o in candidates if o.matrix_world.determinant() < 0]
+        mirrored = [o.name for o in objs if o.matrix_world.determinant() < 0]
         if mirrored:
             shown = ", ".join(mirrored[:10])
             more  = f" (+{len(mirrored) - 10} more)" if len(mirrored) > 10 else ""
@@ -1195,83 +1305,47 @@ class HIST_OT_BatchExport(Operator):
         if not directory:
             self.report({"ERROR"}, "No export directory set.")
             return {"CANCELLED"}
-        os.makedirs(directory, exist_ok=True)
 
-        lib              = get_library(context)
-        fmt              = settings.file_format
-        exportable_types = {"MESH", "CURVE", "SURFACE", "META", "FONT", "GREASEPENCIL"}
-
-        # ------------------------------------------------------------------ #
-        # SELECTED — SINGLE FILE                                               #
-        # ------------------------------------------------------------------ #
-        if settings.export_scope == "SELECTED_SINGLE":
-            candidates = [o for o in context.selected_objects if o.type in exportable_types]
-            if not candidates:
-                self.report({"WARNING"}, "No exportable objects found in selection.")
-                return {"CANCELLED"}
-
-            self._warn_mirrored(candidates)
-
-            filename = settings.export_filename.strip() or "export"
-            filepath = os.path.join(directory, filename + file_extension_for_format(fmt))
-
-            try:
-                self._do_export(filepath, settings, use_selection=True)
-            except Exception as e:
-                self.report({"ERROR"}, f"Export failed: {e}")
-                return {"CANCELLED"}
-
-            n = self._inject(filepath, candidates, lib, settings)
-            self.report({"INFO"},
-                f"Exported {len(candidates)} object(s) to '{filepath}' "
-                f"({n} node(s) with injected extras).")
-            return {"FINISHED"}
-
-        # ------------------------------------------------------------------ #
-        # ALL or SELECTED — one file per object                                #
-        # ------------------------------------------------------------------ #
-        candidates = (
-            list(context.selected_objects) if settings.export_scope == "SELECTED"
-            else list(context.scene.objects)
-        )
-        candidates = [o for o in candidates if o.type in exportable_types]
-        if not candidates:
-            self.report({"WARNING"}, "No exportable objects found.")
+        jobs = self._build_jobs(context, settings)
+        if not jobs:
+            what = "collections ticked" if settings.export_target == "COLLECTIONS" else "objects selected"
+            self.report({"WARNING"}, f"Nothing to export: no exportable visible {what}.")
             return {"CANCELLED"}
 
-        self._warn_mirrored(candidates)
+        os.makedirs(directory, exist_ok=True)
 
-        original_active    = context.view_layer.objects.active
+        all_objs = {}
+        for _label, _stem, objs in jobs:
+            for o in objs:
+                all_objs[o.name] = o
+        self._warn_mirrored(list(all_objs.values()))
+
+        lib                = get_library(context)
+        ext                = file_extension_for_format(settings.file_format)
+        view_layer         = context.view_layer
         original_selection = list(context.selected_objects)
-        exported, skipped  = [], []
+        original_active    = view_layer.objects.active
+        exported, failed   = [], []
 
-        for obj in candidates:
-            filepath = os.path.join(
-                directory,
-                bpy.path.clean_name(obj.name) + file_extension_for_format(fmt),
-            )
-            try:
-                bpy.ops.object.select_all(action="DESELECT")
-                obj.select_set(True)
-                context.view_layer.objects.active = obj
-                self._do_export(filepath, settings, use_selection=True)
-                self._inject(filepath, [obj], lib, settings)
-                exported.append(obj.name)
-            except Exception as e:
-                skipped.append(obj.name)
-                self.report({"WARNING"}, f"Failed '{obj.name}': {e}")
+        try:
+            for label, stem, objs in jobs:
+                filepath = os.path.join(directory, stem + ext)
+                try:
+                    self._select_only(view_layer, objs)
+                    self._do_export(filepath, settings, objs)
+                    self._inject(filepath, objs, lib, settings)
+                    exported.append(label)
+                except Exception as e:
+                    failed.append(label)
+                    self.report({"WARNING"}, f"Failed '{label}': {e}")
+        finally:
+            self._restore_selection(view_layer, original_selection, original_active)
 
-        bpy.ops.object.select_all(action="DESELECT")
-        for o in original_selection:
-            o.select_set(True)
-        if original_active:
-            context.view_layer.objects.active = original_active
-
-        msg = f"Exported {len(exported)} object(s) to '{directory}'"
-        if skipped:
-            msg += f" | {len(skipped)} failed: {', '.join(skipped)}"
-        self.report({"INFO"}, msg)
-        return {"FINISHED"}
+        msg = f"Exported {len(exported)} file(s) to '{directory}'"
+        if failed:
+            msg += f" | {len(failed)} failed: {', '.join(failed)}"
+        self.report({"WARNING" if failed else "INFO"}, msg)
+        return {"FINISHED"} if exported else {"CANCELLED"}
 
 # ---------------------------------------------------------------------------
 # Drawing helpers
@@ -1456,26 +1530,54 @@ class HIST_PT_ExportPanel(Panel):
     def draw(self, context):
         layout = self.layout
         s      = context.scene.hist_export_settings
+
+        # 1. Where + file type
         row = layout.row(align=True)
         row.prop(s, "directory", text="Directory")
         row.operator("hist.browse_export_dir", text="", icon="FILE_FOLDER")
-        layout.row(align=True).prop(s, "file_format",  expand=True)
-        layout.row(align=True).prop(s, "export_scope", expand=True)
-        if s.export_scope == "SELECTED_SINGLE":
-            layout.prop(s, "export_filename")
-        col = layout.column(align=True)
+        layout.prop(s, "file_format", text="Format")
+
+        layout.separator()
+
+        # 2. What to export
+        layout.label(text="What to export")
+        layout.row(align=True).prop(s, "export_target", expand=True)
+
+        if s.export_target == "COLLECTIONS":
+            box = layout.box()
+            n_ticked = sum(1 for c, _d in collection_hierarchy(context.scene) if c.hist_export_select)
+            box.label(text=f"Tick the collections to export ({n_ticked} selected)",
+                      icon="OUTLINER_COLLECTION")
+            box.template_list("HIST_UL_CollectionList", "", bpy.data, "collections",
+                              s, "active_collection_index", rows=6)
+            row = box.row(align=True)
+            row.operator("hist.select_export_collections", text="Select All").action = "ALL"
+            row.operator("hist.select_export_collections", text="Select None").action = "NONE"
+            box.label(text="Nested collections and their objects are included.", icon="INFO")
+        else:
+            layout.label(text=f"{len(context.selected_objects)} object(s) selected", icon="RESTRICT_SELECT_OFF")
+
+        # 3. How to write it
+        layout.separator()
+        layout.prop(s, "output_mode", text="Output")
+        if s.output_mode == "SINGLE":
+            layout.prop(s, "export_filename", text="File Name")
+        else:
+            unit = "collection" if s.export_target == "COLLECTIONS" else "object"
+            layout.label(text=f"One file per {unit}", icon="INFO")
+
+        # 4. Options
+        layout.separator()
+        box = layout.box()
+        box.label(text="Options")
+        col = box.column(align=True)
         col.prop(s, "export_textures")
         col.prop(s, "apply_modifiers")
         col.prop(s, "export_collections")
         col.prop(s, "active_scene_only")
+
         layout.separator()
-        layout.prop(s, "extras_layout", text="Extras")
-        if s.extras_layout == "NORMALIZED":
-            layout.label(text="Sources once in root extras.hist.sources", icon="INFO")
-        else:
-            layout.label(text="Legacy: full copies in node extras", icon="INFO")
-        layout.separator()
-        layout.operator("hist.batch_export",  icon="EXPORT", text="Batch Export")
+        layout.operator("hist.batch_export",  icon="EXPORT", text="Export")
         layout.operator("hist.export_report", icon="TEXT")
 
 # ---------------------------------------------------------------------------
@@ -1491,6 +1593,7 @@ classes = (
     HistImportSettings,
     HIST_UL_LibraryList,
     HIST_UL_ObjectRefList,
+    HIST_UL_CollectionList,
     HIST_OT_ClearFilters,
     HIST_OT_OpenURL,
     HIST_OT_LibAddSource,
@@ -1504,6 +1607,7 @@ classes = (
     HIST_OT_RefRemoveSource,
     HIST_OT_ImportSources,
     HIST_OT_BrowseExportDir,
+    HIST_OT_SelectExportCollections,
     HIST_OT_ExportReport,
     HIST_OT_BatchExport,
     HIST_PT_LibraryPanel,
@@ -1519,6 +1623,8 @@ def register():
     bpy.types.Scene.hist_export_settings = PointerProperty(type=HistExportSettings)
     bpy.types.Scene.hist_import_settings = PointerProperty(type=HistImportSettings)
     bpy.types.Object.hist_source_refs    = PointerProperty(type=ObjectSourceRefs)
+    bpy.types.Collection.hist_export_select = BoolProperty(
+        name="Export", description="Include this collection in the export", default=False)
 
 def unregister():
     for cls in reversed(classes):
@@ -1527,6 +1633,7 @@ def unregister():
     del bpy.types.Scene.hist_export_settings
     del bpy.types.Scene.hist_import_settings
     del bpy.types.Object.hist_source_refs
+    del bpy.types.Collection.hist_export_select
 
 if __name__ == "__main__":
     register()
