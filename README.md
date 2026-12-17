@@ -30,15 +30,13 @@ The add-on adds a panel to the 3D Viewport sidebar (N) → "Sources" tab.
 1. **Build the source library.** Add the sources you use, with their source-criticism details.
 
 <img width="356" height="350" alt="image" src="https://github.com/user-attachments/assets/6f325a13-398b-40da-b9b2-d02484ea0aae" />
+<img width="365" height="252" alt="image" src="https://github.com/user-attachments/assets/45f6bdfc-eb2a-436b-8a98-da7e66d090ef" />
    
 3. **Link sources to the model.** Select an object or collection and assign one or more sources.
 
-<img width="365" height="252" alt="image" src="https://github.com/user-attachments/assets/45f6bdfc-eb2a-436b-8a98-da7e66d090ef" />
 <img width="369" height="318" alt="image" src="https://github.com/user-attachments/assets/9ecb5277-382a-44c6-9c3c-2c59ce974d77" />
 
 4. **Add reconstruction notes.** Describe the reconstruction decisions for the project, building or collection.
-
-   ![Notes](docs/images/notes.png)
 
 5. **Export.** Choose the export options and export to GLB/glTF. The source and note data is embedded in the file.
 
