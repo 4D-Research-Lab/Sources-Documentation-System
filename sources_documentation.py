@@ -3,12 +3,17 @@
 bl_info = {
     "name": "Historical Source Documentation",
     "author": "Tijm Lanjouw/Claude Sonnet 4.6",
-    "version": (2, 4, 1),
+    "version": (2, 5, 0),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar > Hist. Sources",
     "description": "Document historical sources for architectural reconstruction",
     "category": "Object",
 }
+
+# Link to the GitHub repository of this add-on. It is written into every
+# exported file (asset.extras.hist.exporter_addon_url). Fill it in; if it is
+# left empty the field is simply omitted from the export.
+EXPORTER_ADDON_URL = ""
 
 import bpy
 import os
@@ -209,6 +214,43 @@ def collection_hierarchy(scene):
     walk(scene.collection, 0)
     return result
 
+def build_collection_tree(roots, export_names):
+    """
+    Collection hierarchy to write into the glTF, restricted to what is exported.
+
+    roots        — collections that become the top-level collection nodes
+    export_names — names of the objects that are exported
+
+    Returns a list of branches:
+        {"name": collection name, "objects": [object names], "children": [branches]}
+    A collection only appears if it contains (directly or in a nested collection)
+    at least one exported object, so unused collections never become nodes.
+    An object linked to several collections is placed in the first one found.
+    """
+    placed = set()
+
+    def build(coll):
+        objects = []
+        for o in coll.objects:
+            if o.name in export_names and o.name not in placed:
+                placed.add(o.name)
+                objects.append(o.name)
+        children = []
+        for child in coll.children:
+            branch = build(child)
+            if branch:
+                children.append(branch)
+        if not objects and not children:
+            return None
+        return {"name": coll.name, "objects": objects, "children": children}
+
+    tree = []
+    for root in roots:
+        branch = build(root)
+        if branch:
+            tree.append(branch)
+    return tree
+
 # ---------------------------------------------------------------------------
 # Shared helpers
 # ---------------------------------------------------------------------------
@@ -262,14 +304,17 @@ def _import_rows_into_library(lib, rows, skip_duplicates):
 #
 #   asset (top of the file):
 #       gltf["asset"]["extras"]["hist"] = {
-#           "schema": 1, "addon_version": "2.4.1",
-#           "exported": "...", "blend_file": "..."
-#       }
+#           "schema": 1,
+#           "creator": "...", "organisation": "...",
+#           "exported": "...", "blend_file": "...",
+#           "exporter_addon_name": "...", "exporter_addon_version": "2.5.0",
+#           "exporter_addon_url": "https://github.com/..."
+#       }                                     # empty values are omitted
 #   root (source library, stored once per file):
 #       gltf["extras"]["hist"] = {
 #           "sources": { "<source_id>": { title, type, date, toponym,
 #                        repository, inventory_nr, url, reliability,
-#                        description, notes } }     # empty fields omitted
+#                        description, notes } }
 #       }
 #   node:
 #       node["extras"]["hist"] = {
@@ -330,16 +375,19 @@ def build_hist_node_extras(obj):
         hist["uncertainty"] = uncertainty
     return {EXTRAS_NS: hist} if hist else {}
 
-def build_asset_hist_extras():
+def build_asset_hist_extras(settings):
     """General file information. Goes into asset.extras, i.e. the top of the file."""
-    hist = {
-        "schema":        HIST_SCHEMA_VERSION,
-        "addon_version": ".".join(str(n) for n in bl_info["version"]),
-        "exported":      datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
-    }
     blend_name = os.path.basename(bpy.data.filepath)
-    if blend_name:
-        hist["blend_file"] = blend_name
+    hist = _clean({
+        "schema":                 HIST_SCHEMA_VERSION,
+        "creator":                settings.creator.strip(),
+        "organisation":           settings.organisation.strip(),
+        "exported":               datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "blend_file":             blend_name,
+        "exporter_addon_name":    bl_info["name"],
+        "exporter_addon_version": ".".join(str(n) for n in bl_info["version"]),
+        "exporter_addon_url":     EXPORTER_ADDON_URL.strip(),
+    })
     return {EXTRAS_NS: hist}
 
 def build_root_hist_extras(objs, library):
@@ -356,7 +404,7 @@ def build_root_hist_extras(objs, library):
                 sources[sid] = source_record(src)
     return {EXTRAS_NS: {"sources": sources}}
 
-def build_export_payload(objs, library):
+def build_export_payload(objs, library, settings):
     """
     Return (extras_by_name, file_extras).
       extras_by_name — { blender_object_name: node_extras_dict }
@@ -369,7 +417,7 @@ def build_export_payload(objs, library):
         if extras:
             extras_by_name[obj.name] = extras
     file_extras = {
-        "asset": build_asset_hist_extras(),
+        "asset": build_asset_hist_extras(settings),
         "root":  build_root_hist_extras(objs, library),
     }
     return extras_by_name, file_extras
@@ -378,8 +426,11 @@ def build_export_payload(objs, library):
 # Post-export injection — GLB (binary) and GLTF (plain JSON)
 # ---------------------------------------------------------------------------
 #
-# Node extras are merged only into nodes that carry a "mesh" (so an empty
-# collection node that happens to share a name with an object is skipped).
+# After Blender has written the file, this add-on patches the glTF JSON:
+#   1. node extras (references + uncertainty) on mesh nodes, matched by name
+#   2. asset.extras and root extras
+#   3. the collection hierarchy: one empty node per used collection, with the
+#      exported object nodes moved underneath it
 #
 # GLB format (little-endian):
 #   12 bytes — file header  (magic 0x46546C67, version 2, total length)
@@ -394,10 +445,55 @@ GLB_VERSION     = 2
 CHUNK_TYPE_JSON = 0x4E4F534A
 CHUNK_TYPE_BIN  = 0x004E4942
 
-def _patch_gltf(gltf, extras_by_name, file_extras):
+def _apply_collection_tree(gltf, tree):
     """
-    Merge extras into matching mesh nodes, asset.extras and the root extras.
-    Returns the number of nodes patched.
+    Create an empty node (identity transform) for every collection in `tree` and
+    move the matching root-level object nodes underneath. Object nodes that are
+    already children of another node (Blender parenting) are left where they are.
+    Returns the number of collection nodes created.
+    """
+    scenes = gltf.get("scenes")
+    nodes  = gltf.get("nodes")
+    if not tree or not scenes or not nodes:
+        return 0
+
+    scene       = scenes[gltf.get("scene", 0)]
+    scene_roots = list(scene.get("nodes", []))
+    root_set    = set(scene_roots)
+
+    index_by_name = {}                      # computed before any collection node is added
+    for i, node in enumerate(nodes):
+        index_by_name.setdefault(node.get("name", ""), i)
+
+    moved   = set()
+    created = [0]
+
+    def make(branch):
+        children = []
+        for sub in branch["children"]:
+            idx = make(sub)
+            if idx is not None:
+                children.append(idx)
+        for object_name in branch["objects"]:
+            idx = index_by_name.get(object_name)
+            if idx is not None and idx in root_set and idx not in moved:
+                moved.add(idx)
+                children.append(idx)
+        if not children:
+            return None
+        nodes.append({"name": branch["name"], "children": children})
+        created[0] += 1
+        return len(nodes) - 1
+
+    new_roots = [i for i in (make(branch) for branch in tree) if i is not None]
+    if new_roots:
+        scene["nodes"] = new_roots + [i for i in scene_roots if i not in moved]
+    return created[0]
+
+def _patch_gltf(gltf, extras_by_name, file_extras, collection_tree):
+    """
+    Merge extras into matching mesh nodes, asset.extras and the root extras,
+    then build the collection hierarchy. Returns the number of nodes patched.
     """
     injected = 0
     for node in gltf.get("nodes", []):
@@ -415,6 +511,8 @@ def _patch_gltf(gltf, extras_by_name, file_extras):
         root_extras = file_extras.get("root")
         if root_extras:
             gltf.setdefault("extras", {}).update(root_extras)
+
+    _apply_collection_tree(gltf, collection_tree)
     return injected
 
 # A JSON array consisting only of numbers, e.g. "[\n  0.0,\n  1.5,\n  -2\n]"
@@ -430,12 +528,12 @@ def _collapse_numeric_arrays(text):
         lambda m: "[" + re.sub(r"\s*,\s*", ", ", m.group(1)) + "]", text
     )
 
-def inject_extras_into_glb(filepath, extras_by_name, file_extras=None):
+def inject_extras_into_glb(filepath, extras_by_name, file_extras=None, collection_tree=None):
     """
-    Inject extras into a GLB file by patching the JSON chunk.
+    Patch the JSON chunk of a GLB file.
     Preserves the BIN chunk (geometry/textures) exactly as-is.
     """
-    if not extras_by_name and not file_extras:
+    if not extras_by_name and not file_extras and not collection_tree:
         return 0
 
     with open(filepath, "rb") as f:
@@ -450,10 +548,7 @@ def inject_extras_into_glb(filepath, extras_by_name, file_extras=None):
         raise ValueError("GLB chunk 0 is not JSON")
 
     gltf     = json.loads(data[20 : 20 + chunk0_len].decode("utf-8"))
-    injected = _patch_gltf(gltf, extras_by_name, file_extras)
-
-    if not injected and not file_extras:
-        return 0
+    injected = _patch_gltf(gltf, extras_by_name, file_extras, collection_tree)
 
     # Re-serialise JSON chunk (compact: GLB is binary anyway)
     new_json  = json.dumps(gltf, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -470,34 +565,33 @@ def inject_extras_into_glb(filepath, extras_by_name, file_extras=None):
 
     return injected
 
-def inject_extras_into_gltf(filepath, extras_by_name, file_extras=None):
+def inject_extras_into_gltf(filepath, extras_by_name, file_extras=None, collection_tree=None):
     """
-    Inject extras into a GLTF (plain JSON) file.
+    Patch a GLTF (plain JSON) file.
     Works for both GLTF_SEPARATE (.gltf + .bin) and GLTF_EMBEDDED.
     Only the .gltf file is modified; .bin and texture files are untouched.
     Output is indented, with numeric arrays collapsed onto one line.
     """
-    if not extras_by_name and not file_extras:
+    if not extras_by_name and not file_extras and not collection_tree:
         return 0
 
     with open(filepath, "r", encoding="utf-8") as f:
         gltf = json.load(f)
 
-    injected = _patch_gltf(gltf, extras_by_name, file_extras)
+    injected = _patch_gltf(gltf, extras_by_name, file_extras, collection_tree)
 
-    if injected or file_extras:
-        text = json.dumps(gltf, ensure_ascii=False, indent=2)
-        with open(filepath, "w", encoding="utf-8") as f:
-            f.write(_collapse_numeric_arrays(text))
+    text = json.dumps(gltf, ensure_ascii=False, indent=2)
+    with open(filepath, "w", encoding="utf-8") as f:
+        f.write(_collapse_numeric_arrays(text))
 
     return injected
 
-def inject_extras_into_file(filepath, fmt, extras_by_name, file_extras=None):
+def inject_extras_into_file(filepath, fmt, extras_by_name, file_extras=None, collection_tree=None):
     """Route to the correct injector based on export format."""
     if fmt == "GLB":
-        return inject_extras_into_glb(filepath, extras_by_name, file_extras)
+        return inject_extras_into_glb(filepath, extras_by_name, file_extras, collection_tree)
     # GLTF_SEPARATE and GLTF_EMBEDDED both produce a plain .gltf JSON file
-    return inject_extras_into_gltf(filepath, extras_by_name, file_extras)
+    return inject_extras_into_gltf(filepath, extras_by_name, file_extras, collection_tree)
 
 # ---------------------------------------------------------------------------
 # Data model
@@ -556,12 +650,15 @@ class HistExportSettings(PropertyGroup):
                             description="File name for single-file export (without extension)",
                             default="export")
     active_collection_index: IntProperty(name="Active Collection Row", default=0)
+    creator:            StringProperty(name="Creator",
+                            description="Creator of the model. Written to asset.extras.hist.creator",
+                            default="")
+    organisation:       StringProperty(name="Organisation",
+                            description="Organisation of the creator. Written to asset.extras.hist.organisation",
+                            default="")
     export_textures:    BoolProperty(name="Include Textures", default=True)
     apply_modifiers:    BoolProperty(name="Apply Modifiers",
                             description="Apply modifiers to exported meshes", default=False)
-    export_collections: BoolProperty(name="Full Collection Hierarchy",
-                            description="Export collections as empty nodes to preserve hierarchy",
-                            default=True)
     active_scene_only:  BoolProperty(name="Active Scene Only",
                             description=("Only export the active scene. Prevents unrelated scenes "
                                          "(e.g. leftover 'fbx_temp.001') from appearing in the "
@@ -1128,7 +1225,7 @@ class HIST_OT_ExportReport(Operator):
 # Operator — glTF export (selected objects / selected collections)
 # ---------------------------------------------------------------------------
 #
-# Every export is a list of "jobs": (label, file stem, [objects]).
+# Every export is a list of "jobs": (label, file stem, [objects], [root collections]).
 #
 #   Selected Objects     + Single file    -> 1 job  : all selected objects
 #   Selected Objects     + Separate files -> N jobs : one per selected object
@@ -1137,9 +1234,14 @@ class HIST_OT_ExportReport(Operator):
 #   Selected Collections + Separate files -> N jobs : one per ticked collection
 #                                                      (incl. nested)
 #
-# For each job the objects are selected, then the Blender glTF exporter runs
-# with use_selection=True and "Full Collection Hierarchy", which keeps the
-# collection structure as empty nodes. Source extras are injected afterwards.
+# For each job the objects are selected and the Blender glTF exporter runs with
+# use_selection=True. Blender is NOT asked to write collection nodes (that would
+# also write unused collections). Instead, this add-on adds the collection
+# hierarchy itself afterwards, restricted to the collections that are actually
+# used (see build_collection_tree / _apply_collection_tree):
+#   - Selected Collections: the selected collection is the top node, followed by
+#     its nested collections that contain exported objects.
+#   - Selected Objects: the chain of collections leading to the selected objects.
 # ---------------------------------------------------------------------------
 
 def _gltf_exporter_has_property(prop_name):
@@ -1149,20 +1251,13 @@ def _gltf_exporter_has_property(prop_name):
     except Exception:
         return False
 
-def _all_layer_collections(layer_coll, result=None):
-    if result is None:
-        result = []
-    for lc in layer_coll.children:
-        result.append(lc)
-        _all_layer_collections(lc, result)
-    return result
-
 class HIST_OT_BatchExport(Operator):
     bl_idname      = "hist.batch_export"
     bl_label       = "Export glTF / GLB"
     bl_description = (
         "Export the selected objects or ticked collections as glTF/GLB, in a single "
-        "file or separate files, with historical sources written to the extras"
+        "file or separate files, with the used collection hierarchy and historical "
+        "sources written into the file"
     )
 
     # ------------------------------------------------------------------
@@ -1183,13 +1278,14 @@ class HIST_OT_BatchExport(Operator):
         jobs     = []
 
         if settings.export_target == "OBJECTS":
+            scene_roots = list(context.scene.collection.children)
             objs = [o for o in context.selected_objects if self._is_exportable(vl, o)]
             if not objs:
                 return jobs
             if separate:
-                jobs = [(o.name, bpy.path.clean_name(o.name), [o]) for o in objs]
+                jobs = [(o.name, bpy.path.clean_name(o.name), [o], scene_roots) for o in objs]
             else:
-                jobs = [("selection", self._single_stem(settings), objs)]
+                jobs = [("selection", self._single_stem(settings), objs, scene_roots)]
             return jobs
 
         # --- Collections ---
@@ -1204,7 +1300,7 @@ class HIST_OT_BatchExport(Operator):
             for coll in colls:
                 objs = objects_of(coll)
                 if objs:
-                    jobs.append((coll.name, bpy.path.clean_name(coll.name), objs))
+                    jobs.append((coll.name, bpy.path.clean_name(coll.name), objs, [coll]))
                 else:
                     self.report({"WARNING"}, f"Collection '{coll.name}' has no exportable visible objects; skipped.")
         else:
@@ -1213,7 +1309,13 @@ class HIST_OT_BatchExport(Operator):
                 for o in objects_of(coll):
                     merged[o.name] = o
             if merged:
-                jobs = [("collections", self._single_stem(settings), list(merged.values()))]
+                # A ticked collection inside another ticked collection is nested
+                # under it, so only collections without a ticked ancestor are roots.
+                nested = set()
+                for coll in colls:
+                    nested.update(d.name for d in coll.children_recursive)
+                roots = [c for c in colls if c.name not in nested]
+                jobs = [("collections", self._single_stem(settings), list(merged.values()), roots)]
         return jobs
 
     @staticmethod
@@ -1256,22 +1358,8 @@ class HIST_OT_BatchExport(Operator):
     # Export of one job
     # ------------------------------------------------------------------
 
-    def _do_export(self, filepath, settings, objs):
+    def _do_export(self, filepath, settings):
         """Run the glTF exporter for the currently selected objects (export_extras=False)."""
-        vl           = bpy.context.view_layer
-        export_names = {o.name for o in objs}
-
-        # Temporarily exclude layer collections that contain none of the objects
-        # to export, so they don't show up as empty nodes. Only touch collections
-        # that are currently included, and restore exactly those afterwards.
-        changed = []
-        for lc in _all_layer_collections(vl.layer_collection):
-            if lc.exclude:
-                continue
-            if not any(o.name in export_names for o in lc.collection.all_objects):
-                lc.exclude = True
-                changed.append(lc)
-
         kwargs = dict(
             filepath=filepath,
             use_selection=True,
@@ -1279,25 +1367,22 @@ class HIST_OT_BatchExport(Operator):
             export_format=settings.file_format,
             export_extras=False,
             export_apply=settings.apply_modifiers,
-            export_hierarchy_full_collections=settings.export_collections,
+            export_hierarchy_full_collections=False,   # collections are added by this add-on
             export_materials="EXPORT" if settings.export_textures else "NONE",
         )
         # Keep unrelated scenes (e.g. leftover "fbx_temp.001") out of glTF "scenes".
         if settings.active_scene_only and _gltf_exporter_has_property("use_active_scene"):
             kwargs["use_active_scene"] = True
 
-        try:
-            bpy.ops.export_scene.gltf(**kwargs)
-        finally:
-            for lc in changed:
-                lc.exclude = False
+        bpy.ops.export_scene.gltf(**kwargs)
 
-    def _inject(self, filepath, objs, library, settings):
-        """Build extras for the exported objects and inject them into the file."""
-        extras_by_name, file_extras = build_export_payload(objs, library)
+    def _inject(self, filepath, objs, roots, library, settings):
+        """Add extras and the collection hierarchy to the exported file."""
+        extras_by_name, file_extras = build_export_payload(objs, library, settings)
+        tree = build_collection_tree(roots, {o.name for o in objs})
         try:
             return inject_extras_into_file(
-                filepath, settings.file_format, extras_by_name, file_extras
+                filepath, settings.file_format, extras_by_name, file_extras, tree
             )
         except Exception as e:
             self.report({"WARNING"}, f"Injection failed for '{filepath}': {e}")
@@ -1339,7 +1424,7 @@ class HIST_OT_BatchExport(Operator):
         os.makedirs(directory, exist_ok=True)
 
         all_objs = {}
-        for _label, _stem, objs in jobs:
+        for _label, _stem, objs, _roots in jobs:
             for o in objs:
                 all_objs[o.name] = o
         self._warn_mirrored(list(all_objs.values()))
@@ -1352,12 +1437,12 @@ class HIST_OT_BatchExport(Operator):
         exported, failed   = [], []
 
         try:
-            for label, stem, objs in jobs:
+            for label, stem, objs, roots in jobs:
                 filepath = os.path.join(directory, stem + ext)
                 try:
                     self._select_only(view_layer, objs)
-                    self._do_export(filepath, settings, objs)
-                    self._inject(filepath, objs, lib, settings)
+                    self._do_export(filepath, settings)
+                    self._inject(filepath, objs, roots, lib, settings)
                     exported.append(label)
                 except Exception as e:
                     failed.append(label)
@@ -1595,9 +1680,12 @@ class HIST_PT_ExportPanel(Panel):
         box = layout.box()
         box.label(text="Options")
         col = box.column(align=True)
+        col.prop(s, "creator")
+        col.prop(s, "organisation")
+        box.separator()
+        col = box.column(align=True)
         col.prop(s, "export_textures")
         col.prop(s, "apply_modifiers")
-        col.prop(s, "export_collections")
         col.prop(s, "active_scene_only")
 
         layout.separator()
