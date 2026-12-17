@@ -59,10 +59,3 @@ This add-on adds the following metadata to the export. Their presence and value 
 
 If a property is missing, that value is simply left out.
 
-## Version
-
-Current version: 2.5.0
-
-## License
-
-TODO
