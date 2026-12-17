@@ -6,13 +6,12 @@ A Blender 4.5 add-on for documenting the sources behind historical 3D reconstruc
 
 - **Source library**: create and manage archival and other sources in one place, with source reliability information.
 - **Source linking**: attach sources to objects and collections in the scene.
-- **Reconstruction notes**: record notes on how and why parts were reconstructed, at project, building and collection level.
+- **Object dependent notes**: add notes to objects about how a specific source was used.
+- **Export selected objects or selected collections**, as a single file or as separate files
 - **glTF/GLB export**: uses Blender's built-in glTF exporter, then adds the source and note data as custom node extras.
-- **Collection hierarchy** is preserved in the export; only collections that are actually used become nodes
+- **Collection hierarchy** is preserved in the export; only collections that are actually used become nodes.
 - **Hidden objects and collections are not exported**
-- **Export metadata**: writes export information (schema, add-on version, export date, blend file) to `asset.extras.hist`.
-- **Uncertainty** values set by a separate add-on are included in the export (see [Data from other add-ons](#data-from-other-add-ons))
-- **Georeference** from Blender GIS is written to the file header when available
+- **Export metadata**: writes exported model information (schema, add-on version, export date, blend file, author and organisation) to `asset.extras.hist`.
 - **Viewer-ready output**: exported files carry their documentation, so a viewer can show sources and notes without a separate database.
 - **Separate text report** of all objects and their sources
 
