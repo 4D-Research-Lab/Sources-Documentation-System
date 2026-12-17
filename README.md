@@ -1,10 +1,10 @@
 # Historical Source Documentation
 
-A Blender 4.5 add-on for documenting the sources behind historical 3D reconstructions. It manages a source-criticism library, links sources and reconstruction notes to your model, and embeds them in exported glTF/GLB files. The exported files can be read by a web viewer (e.g. a Babylon.js viewer).
+A Blender 4.5 add-on for documenting the sources behind historical 3D reconstructions. It manages a source library, links sources and reconstruction notes to your model, and embeds them in exported glTF/GLB files. The exported files can be read by a web viewer (e.g. a Babylon.js viewer).
 
 ## Features
 
-- **Source library**: create and manage archival and other sources in one place, with source-criticism information.
+- **Source library**: create and manage archival and other sources in one place, with source reliability information.
 - **Source linking**: attach sources to objects and collections in the scene.
 - **Reconstruction notes**: record notes on how and why parts were reconstructed, at project, building and collection level.
 - **glTF/GLB export**: uses Blender's built-in glTF exporter, then adds the source and note data as custom node extras.
@@ -41,7 +41,6 @@ The add-on adds a panel to the 3D Viewport sidebar (N) → "Sources" tab.
 5. **Export.** Choose the export options and export to GLB/glTF. The source and note data is embedded in the file.
 
 <img width="365" height="343" alt="image" src="https://github.com/user-attachments/assets/1d2c1612-d3d0-4e78-9fe2-b1f3ceefe3ff" />
-
 
 6. **View.** Open the exported file in a compatible viewer.
 
