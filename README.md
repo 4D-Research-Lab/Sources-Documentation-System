@@ -25,7 +25,7 @@ A Blender 4.5 add-on for documenting the sources behind historical 3D reconstruc
 
 The add-on adds a panel to the **TODO: 3D Viewport sidebar (N) → "Sources" tab**.
 
-![Overview of the add-on panel](docs/images/panel-overview.png)
+![Overview of the add-on panel](https://github.com/user-attachments/assets/07c64044-b247-457e-80df-2a6a3c00b933)
 
 | Section | Purpose |
 |---|---|
@@ -45,6 +45,7 @@ The add-on adds a panel to the **TODO: 3D Viewport sidebar (N) → "Sources" tab
 2. **Link sources to the model.** Select an object or collection and assign one or more sources.
 
    ![Linking sources](docs/images/link-sources.png)
+
 
 3. **Add reconstruction notes.** Describe the reconstruction decisions for the project, building or collection.
 
