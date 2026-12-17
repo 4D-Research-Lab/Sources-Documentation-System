@@ -23,24 +23,14 @@ A Blender 4.5 add-on for documenting the sources behind historical 3D reconstruc
 
 ## Interface
 
-The add-on adds a panel to the **TODO: 3D Viewport sidebar (N) → "Sources" tab**.
-
-![Overview of the add-on panel](https://github.com/user-attachments/assets/07c64044-b247-457e-80df-2a6a3c00b933)
-
-| Section | Purpose |
-|---|---|
-| **Source Library** | Add, edit and remove sources. |
-| **Object / Collection Sources** | Link library sources to the active object or collection. |
-| **Notes** | Write reconstruction notes for the selected element. |
-| **Export** | Choose export options and write the GLB/glTF file. |
-
-*TODO: adjust the section names to match the add-on and add a screenshot for each section.*
+The add-on adds a panel to the 3D Viewport sidebar (N) → "Sources" tab.
 
 ## Workflow
 
 1. **Build the source library.** Add the sources you use, with their source-criticism details.
 
-   ![Source library](docs/images/source-library.png)
+   ![Source library](<img width="356" height="350" alt="image" src="https://github.com/user-attachments/assets/6f325a13-398b-40da-b9b2-d02484ea0aae" />) 
+
 
 2. **Link sources to the model.** Select an object or collection and assign one or more sources.
 
