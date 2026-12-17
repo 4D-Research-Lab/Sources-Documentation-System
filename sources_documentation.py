@@ -3,7 +3,7 @@
 bl_info = {
     "name": "Historical Source Documentation",
     "author": "Tijm Lanjouw/Claude Sonnet 4.6",
-    "version": (2, 2, 0),
+    "version": (2, 3, 0),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar > Hist. Sources",
     "description": "Document historical sources for architectural reconstruction",
@@ -12,11 +12,13 @@ bl_info = {
 
 import bpy
 import os
+import re
 import json
 import uuid
 import csv
 import math
 import struct
+import datetime
 import webbrowser
 from bpy.types import PropertyGroup, Panel, Operator, UIList
 from bpy.props import (
@@ -58,6 +60,15 @@ EXPORT_SCOPE = [
     ("SELECTED_SINGLE", "Selected — Single File", "Export all selected objects into one file"),
 ]
 
+EXTRAS_LAYOUT = [
+    ("NORMALIZED", "Normalized (recommended)",
+     "Source records stored once in root extras (extras.hist.sources); nodes only hold "
+     "references (extras.hist.refs) and uncertainty. Smaller and easier to read"),
+    ("LEGACY",     "Legacy (per-node copies)",
+     "Previous layout: full source records copied onto every node as "
+     "extras.historical_sources, plus flat uncertainty_index / uncertainty_label"),
+]
+
 SORT_OPTIONS = [
     ("NONE",    "Original Order", "Keep original import/creation order"),
     ("TITLE",   "Title",          "Sort alphabetically by title"),
@@ -83,7 +94,12 @@ RELIABILITY_ICONS = {
     "LOW":    "KEYTYPE_JITTER_VEC",
 }
 
+# Legacy extras key (per-node full copies)
 EXTRAS_KEY = "historical_sources"
+
+# Namespace used by the normalized layout (root extras + node extras)
+EXTRAS_NS = "hist"
+HIST_SCHEMA_VERSION = 1
 
 CSV_HEADER = [
     "source_id", "title", "source_type", "date", "toponym",
@@ -223,6 +239,48 @@ def _import_rows_into_library(lib, rows, skip_duplicates):
 # ---------------------------------------------------------------------------
 # Extras helpers
 # ---------------------------------------------------------------------------
+#
+# Two layouts are supported (selectable in the Export panel):
+#
+# NORMALIZED (default)
+#   root:  gltf["extras"]["hist"] = {
+#              "schema": 1, "addon_version": "2.3.0", "exported": "...",
+#              "blend_file": "...",
+#              "sources": { "<source_id>": { title, type, date, toponym,
+#                           repository, inventory_nr, url, reliability,
+#                           description, notes } }     # empty fields omitted
+#          }
+#   node:  node["extras"]["hist"] = {
+#              "refs": [ { "id": "<source_id>", "part": "..." } ],
+#              "uncertainty": { "index": 2, "label": "..." }
+#          }
+#   Each source is stored once; only sources referenced by exported
+#   objects are written.
+#
+# LEGACY
+#   node["extras"]["historical_sources"] = [ full source record + part_note ]
+#   node["extras"]["uncertainty_index"], node["extras"]["uncertainty_label"]
+# ---------------------------------------------------------------------------
+
+def _is_empty(value):
+    return value is None or value == ""
+
+def _clean(d):
+    """Drop keys whose value is None or an empty string (0 / False are kept)."""
+    return {k: v for k, v in d.items() if not _is_empty(v)}
+
+def _to_jsonable(value):
+    """Convert Blender ID-property containers to plain Python types."""
+    if hasattr(value, "to_dict"):
+        return value.to_dict()
+    if hasattr(value, "to_list"):
+        return value.to_list()
+    return value
+
+def _custom_prop(obj, key):
+    return _to_jsonable(obj.get(key))
+
+# --- Legacy layout ----------------------------------------------------------
 
 def sources_to_dict_for_export(obj, library):
     result = []
@@ -245,33 +303,108 @@ def sources_to_dict_for_export(obj, library):
     return result
 
 def build_extras_for_object(obj, library):
-    """
-    Return a dict of all extras to inject into node.extras for this object.
-    historical_sources is a real Python list — it becomes a proper JSON array
-    in the exported file (injected post-export, bypassing Blender's property system).
-    """
+    """Legacy layout: full source copies on every node (kept for old viewers)."""
     extras = {}
     sources = sources_to_dict_for_export(obj, library)
     if sources:
         extras[EXTRAS_KEY] = sources
-    uncertainty_index = obj.get("uncertainty_index")
-    uncertainty_label = obj.get("uncertainty_label")
+    uncertainty_index = _custom_prop(obj, "uncertainty_index")
+    uncertainty_label = _custom_prop(obj, "uncertainty_label")
     if uncertainty_index is not None:
         extras["uncertainty_index"] = uncertainty_index
     if uncertainty_label is not None:
         extras["uncertainty_label"] = uncertainty_label
     return extras
 
+# --- Normalized layout ------------------------------------------------------
+
+def source_record(src):
+    """One library source as a compact dict (empty fields omitted)."""
+    return _clean({
+        "title":        src.title,
+        "type":         src.source_type,
+        "date":         src.date,
+        "toponym":      src.toponym,
+        "repository":   src.repository,
+        "inventory_nr": src.inventory_nr,
+        "url":          src.url,
+        "reliability":  src.reliability,
+        "description":  src.description,
+        "notes":        src.notes,
+    })
+
+def build_hist_node_extras(obj):
+    """Normalized layout: references + uncertainty only (no source copies)."""
+    hist = {}
+    refs = [
+        _clean({"id": ref.source_id, "part": ref.part_note})
+        for ref in obj.hist_source_refs.refs
+    ]
+    if refs:
+        hist["refs"] = refs
+    uncertainty = _clean({
+        "index": _custom_prop(obj, "uncertainty_index"),
+        "label": _custom_prop(obj, "uncertainty_label"),
+    })
+    if uncertainty:
+        hist["uncertainty"] = uncertainty
+    return {EXTRAS_NS: hist} if hist else {}
+
+def build_root_hist_extras(objs, library):
+    """Normalized layout: file-level provenance + each referenced source once."""
+    by_id = {s.source_id: s for s in library.sources}
+    sources = {}
+    for obj in objs:
+        for ref in obj.hist_source_refs.refs:
+            sid = ref.source_id
+            if sid in sources:
+                continue
+            src = by_id.get(sid)
+            if src:
+                sources[sid] = source_record(src)
+
+    hist = {
+        "schema":        HIST_SCHEMA_VERSION,
+        "addon_version": ".".join(str(n) for n in bl_info["version"]),
+        "exported":      datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+    blend_name = os.path.basename(bpy.data.filepath)
+    if blend_name:
+        hist["blend_file"] = blend_name
+    hist["sources"] = sources
+    return {EXTRAS_NS: hist}
+
+def build_export_payload(candidates, library, layout):
+    """
+    Return (extras_by_name, root_extras).
+      extras_by_name — { blender_object_name: node_extras_dict }
+      root_extras    — dict merged into gltf["extras"], or None (legacy layout)
+    """
+    extras_by_name = {}
+    if layout == "LEGACY":
+        for obj in candidates:
+            extras = build_extras_for_object(obj, library)
+            if extras:
+                extras_by_name[obj.name] = extras
+        return extras_by_name, None
+
+    for obj in candidates:
+        extras = build_hist_node_extras(obj)
+        if extras:
+            extras_by_name[obj.name] = extras
+    return extras_by_name, build_root_hist_extras(candidates, library)
+
 # ---------------------------------------------------------------------------
 # Post-export injection — GLB (binary) and GLTF (plain JSON)
 # ---------------------------------------------------------------------------
 #
-# Both functions receive:
+# Both injectors receive:
 #   filepath       — path to the exported file
 #   extras_by_name — { blender_object_name: extras_dict }
+#   root_extras    — dict merged into the glTF root "extras" (or None)
 #
-# They find each node by name and merge the extras dict into node["extras"].
-# historical_sources ends up as a real JSON array in both formats.
+# Node extras are merged only into nodes that carry a "mesh" (so an empty
+# collection node that happens to share a name with an object is skipped).
 #
 # GLB format (little-endian):
 #   12 bytes — file header  (magic 0x46546C67, version 2, total length)
@@ -286,24 +419,39 @@ GLB_VERSION     = 2
 CHUNK_TYPE_JSON = 0x4E4F534A
 CHUNK_TYPE_BIN  = 0x004E4942
 
-
-def _patch_nodes(gltf, extras_by_name):
-    """Merge extras into matching nodes. Returns number of nodes patched."""
+def _patch_gltf(gltf, extras_by_name, root_extras):
+    """Merge extras into matching mesh nodes and the root. Returns nodes patched."""
     injected = 0
     for node in gltf.get("nodes", []):
-        name = node.get("name", "")
-        if name in extras_by_name:
-            node.setdefault("extras", {}).update(extras_by_name[name])
+        if "mesh" not in node:
+            continue
+        extras = extras_by_name.get(node.get("name", ""))
+        if extras:
+            node.setdefault("extras", {}).update(extras)
             injected += 1
+    if root_extras:
+        gltf.setdefault("extras", {}).update(root_extras)
     return injected
 
+# A JSON array consisting only of numbers, e.g. "[\n  0.0,\n  1.5,\n  -2\n]"
+_NUM       = r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?"
+_NUM_ARRAY = re.compile(r"\[\s*((?:" + _NUM + r"\s*,\s*)*" + _NUM + r")\s*\]")
 
-def inject_extras_into_glb(filepath, extras_by_name):
+def _collapse_numeric_arrays(text):
     """
-    Inject extras into a GLB file by patching the JSON chunk in-place.
+    Put arrays of plain numbers (translation, rotation, scale, matrix,
+    accessor min/max, ...) on a single line. Only whitespace is changed.
+    """
+    return _NUM_ARRAY.sub(
+        lambda m: "[" + re.sub(r"\s*,\s*", ", ", m.group(1)) + "]", text
+    )
+
+def inject_extras_into_glb(filepath, extras_by_name, root_extras=None):
+    """
+    Inject extras into a GLB file by patching the JSON chunk.
     Preserves the BIN chunk (geometry/textures) exactly as-is.
     """
-    if not extras_by_name:
+    if not extras_by_name and not root_extras:
         return 0
 
     with open(filepath, "rb") as f:
@@ -317,13 +465,13 @@ def inject_extras_into_glb(filepath, extras_by_name):
     if chunk0_type != CHUNK_TYPE_JSON:
         raise ValueError("GLB chunk 0 is not JSON")
 
-    gltf      = json.loads(data[20 : 20 + chunk0_len].decode("utf-8"))
-    injected  = _patch_nodes(gltf, extras_by_name)
+    gltf     = json.loads(data[20 : 20 + chunk0_len].decode("utf-8"))
+    injected = _patch_gltf(gltf, extras_by_name, root_extras)
 
-    if not injected:
+    if not injected and not root_extras:
         return 0
 
-    # Re-serialise JSON chunk
+    # Re-serialise JSON chunk (compact: GLB is binary anyway)
     new_json  = json.dumps(gltf, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     pad       = (4 - len(new_json) % 4) % 4
     new_json += b" " * pad
@@ -338,36 +486,35 @@ def inject_extras_into_glb(filepath, extras_by_name):
 
     return injected
 
-
-def inject_extras_into_gltf(filepath, extras_by_name):
+def inject_extras_into_gltf(filepath, extras_by_name, root_extras=None):
     """
     Inject extras into a GLTF (plain JSON) file.
     Works for both GLTF_SEPARATE (.gltf + .bin) and GLTF_EMBEDDED.
     Only the .gltf file is modified; .bin and texture files are untouched.
+    Output is indented, with numeric arrays collapsed onto one line.
     """
-    if not extras_by_name:
+    if not extras_by_name and not root_extras:
         return 0
 
     with open(filepath, "r", encoding="utf-8") as f:
         gltf = json.load(f)
 
-    injected = _patch_nodes(gltf, extras_by_name)
+    injected = _patch_gltf(gltf, extras_by_name, root_extras)
 
-    if injected:
+    if injected or root_extras:
+        text = json.dumps(gltf, ensure_ascii=False, indent=2)
         with open(filepath, "w", encoding="utf-8") as f:
-            json.dump(gltf, f, ensure_ascii=False, indent=2)
+            f.write(_collapse_numeric_arrays(text))
 
     return injected
 
-
-def inject_extras_into_file(filepath, fmt, extras_by_name):
+def inject_extras_into_file(filepath, fmt, extras_by_name, root_extras=None):
     """Route to the correct injector based on export format."""
     if fmt == "GLB":
-        return inject_extras_into_glb(filepath, extras_by_name)
+        return inject_extras_into_glb(filepath, extras_by_name, root_extras)
     else:
         # GLTF_SEPARATE and GLTF_EMBEDDED both produce a plain .gltf JSON file
-        return inject_extras_into_gltf(filepath, extras_by_name)
-
+        return inject_extras_into_gltf(filepath, extras_by_name, root_extras)
 
 # ---------------------------------------------------------------------------
 # Data model
@@ -427,6 +574,12 @@ class HistExportSettings(PropertyGroup):
     export_collections: BoolProperty(name="Full Collection Hierarchy",
                             description="Export collections as empty nodes to preserve hierarchy",
                             default=True)
+    active_scene_only:  BoolProperty(name="Active Scene Only",
+                            description=("Only export the active scene. Prevents unrelated scenes "
+                                         "(e.g. leftover 'fbx_temp.001') from appearing in the "
+                                         "glTF 'scenes' array"),
+                            default=True)
+    extras_layout:      EnumProperty(name="Extras Layout", items=EXTRAS_LAYOUT, default="NORMALIZED")
     export_filename:    StringProperty(name="File Name",
                             description="File name for single-file export (without extension)",
                             default="export")
@@ -934,13 +1087,20 @@ class HIST_OT_ExportReport(Operator):
         self.report({"INFO"}, f"Report written to Text Editor: '{name}'")
         return {"FINISHED"}
 
+def _gltf_exporter_has_property(prop_name):
+    """True if the installed Blender glTF exporter supports the given option."""
+    try:
+        return prop_name in bpy.ops.export_scene.gltf.get_rna_type().properties.keys()
+    except Exception:
+        return False
 
 class HIST_OT_BatchExport(Operator):
     bl_idname      = "hist.batch_export"
     bl_label       = "Batch Export glTF / GLB"
     bl_description = (
-        "Export objects as glTF/GLB with historical sources injected as real "
-        "JSON arrays in node.extras. Works for GLB, GLTF, and GLTF Embedded."
+        "Export objects as glTF/GLB with historical sources injected into "
+        "extras (root-level source library + per-node references, or the "
+        "legacy per-node layout). Works for GLB, GLTF, and GLTF Embedded."
     )
 
     # ------------------------------------------------------------------
@@ -970,37 +1130,60 @@ class HIST_OT_BatchExport(Operator):
             if not has_content:
                 lc.exclude = True
 
+        kwargs = dict(
+            filepath=filepath,
+            use_selection=use_selection,
+            use_visible=True,
+            export_format=settings.file_format,
+            export_extras=False,
+            export_apply=settings.apply_modifiers,
+            export_hierarchy_full_collections=settings.export_collections,
+            export_materials="EXPORT" if settings.export_textures else "NONE",
+        )
+        # Keep unrelated scenes (e.g. leftover "fbx_temp.001") out of glTF "scenes".
+        # Option only exists in newer glTF exporters, so check before passing it.
+        if settings.active_scene_only and _gltf_exporter_has_property("use_active_scene"):
+            kwargs["use_active_scene"] = True
+
         try:
-            bpy.ops.export_scene.gltf(
-                filepath=filepath,
-                use_selection=use_selection,
-                use_visible=True,
-                export_format=settings.file_format,
-                export_extras=False,
-                export_apply=settings.apply_modifiers,
-                export_hierarchy_full_collections=settings.export_collections,
-                export_materials="EXPORT" if settings.export_textures else "NONE",
-            )
+            bpy.ops.export_scene.gltf(**kwargs)
         finally:
             # Always restore original states
             for lc, has_content in lc_states:
                 if not has_content:
                     lc.exclude = False
 
-    def _inject(self, filepath, candidates, library, fmt):
-        """Build extras for each candidate and inject into the exported file."""
-        extras_by_name = {}
-        for obj in candidates:
-            extras = build_extras_for_object(obj, library)
-            if extras:
-                extras_by_name[obj.name] = extras
-        if not extras_by_name:
+    def _inject(self, filepath, candidates, library, settings):
+        """Build extras for the candidates and inject them into the exported file."""
+        extras_by_name, root_extras = build_export_payload(
+            candidates, library, settings.extras_layout
+        )
+        if not extras_by_name and not root_extras:
             return 0
         try:
-            return inject_extras_into_file(filepath, fmt, extras_by_name)
+            return inject_extras_into_file(
+                filepath, settings.file_format, extras_by_name, root_extras
+            )
         except Exception as e:
             self.report({"WARNING"}, f"Injection failed for '{filepath}': {e}")
             return 0
+
+    def _warn_mirrored(self, candidates):
+        """
+        Warn about objects with a negative world-matrix determinant (mirrored,
+        e.g. scale -1,-1,-1). These can produce flipped normals / shadow problems
+        in viewers. Not changed automatically — apply scale (Ctrl+A) manually.
+        """
+        mirrored = [o.name for o in candidates if o.matrix_world.determinant() < 0]
+        if mirrored:
+            shown = ", ".join(mirrored[:10])
+            more  = f" (+{len(mirrored) - 10} more)" if len(mirrored) > 10 else ""
+            self.report(
+                {"WARNING"},
+                f"{len(mirrored)} object(s) have negative/mirrored scale, which can cause "
+                f"normal or shadow issues in viewers. Consider applying scale (Ctrl+A): "
+                f"{shown}{more}",
+            )
 
     # ------------------------------------------------------------------
     # execute
@@ -1027,6 +1210,8 @@ class HIST_OT_BatchExport(Operator):
                 self.report({"WARNING"}, "No exportable objects found in selection.")
                 return {"CANCELLED"}
 
+            self._warn_mirrored(candidates)
+
             filename = settings.export_filename.strip() or "export"
             filepath = os.path.join(directory, filename + file_extension_for_format(fmt))
 
@@ -1036,7 +1221,7 @@ class HIST_OT_BatchExport(Operator):
                 self.report({"ERROR"}, f"Export failed: {e}")
                 return {"CANCELLED"}
 
-            n = self._inject(filepath, candidates, lib, fmt)
+            n = self._inject(filepath, candidates, lib, settings)
             self.report({"INFO"},
                 f"Exported {len(candidates)} object(s) to '{filepath}' "
                 f"({n} node(s) with injected extras).")
@@ -1054,6 +1239,8 @@ class HIST_OT_BatchExport(Operator):
             self.report({"WARNING"}, "No exportable objects found.")
             return {"CANCELLED"}
 
+        self._warn_mirrored(candidates)
+
         original_active    = context.view_layer.objects.active
         original_selection = list(context.selected_objects)
         exported, skipped  = [], []
@@ -1068,7 +1255,7 @@ class HIST_OT_BatchExport(Operator):
                 obj.select_set(True)
                 context.view_layer.objects.active = obj
                 self._do_export(filepath, settings, use_selection=True)
-                self._inject(filepath, [obj], lib, fmt)
+                self._inject(filepath, [obj], lib, settings)
                 exported.append(obj.name)
             except Exception as e:
                 skipped.append(obj.name)
@@ -1280,8 +1467,13 @@ class HIST_PT_ExportPanel(Panel):
         col.prop(s, "export_textures")
         col.prop(s, "apply_modifiers")
         col.prop(s, "export_collections")
+        col.prop(s, "active_scene_only")
         layout.separator()
-        layout.label(text="Extras injected as real JSON arrays", icon="INFO")
+        layout.prop(s, "extras_layout", text="Extras")
+        if s.extras_layout == "NORMALIZED":
+            layout.label(text="Sources once in root extras.hist.sources", icon="INFO")
+        else:
+            layout.label(text="Legacy: full copies in node extras", icon="INFO")
         layout.separator()
         layout.operator("hist.batch_export",  icon="EXPORT", text="Batch Export")
         layout.operator("hist.export_report", icon="TEXT")
