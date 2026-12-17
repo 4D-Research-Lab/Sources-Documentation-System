@@ -3,7 +3,7 @@
 bl_info = {
     "name": "Historical Source Documentation",
     "author": "Tijm Lanjouw/Claude Sonnet 4.6",
-    "version": (2, 4, 0),
+    "version": (2, 4, 1),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar > Hist. Sources",
     "description": "Document historical sources for architectural reconstruction",
@@ -94,8 +94,12 @@ RELIABILITY_ICONS = {
 # Object types that can be linked to sources and exported
 EXPORTABLE_TYPES = {"MESH", "CURVE", "SURFACE", "META", "FONT", "GREASEPENCIL"}
 
-# Namespace used in the glTF extras (root + nodes)
+# Namespace used in the glTF extras (asset, root and nodes)
 EXTRAS_NS = "hist"
+
+# Version of the *data layout* of the "hist" extras (not the add-on version).
+# Increase it only when the structure changes in a way that breaks readers,
+# e.g. renaming/moving keys such as refs, sources or uncertainty.
 HIST_SCHEMA_VERSION = 1
 
 CSV_HEADER = [
@@ -256,20 +260,24 @@ def _import_rows_into_library(lib, rows, skip_duplicates):
 # Extras (normalized layout)
 # ---------------------------------------------------------------------------
 #
-#   root:  gltf["extras"]["hist"] = {
-#              "schema": 1, "addon_version": "2.4.0", "exported": "...",
-#              "blend_file": "...",
-#              "sources": { "<source_id>": { title, type, date, toponym,
-#                           repository, inventory_nr, url, reliability,
-#                           description, notes } }     # empty fields omitted
-#          }
-#   node:  node["extras"]["hist"] = {
-#              "refs": [ { "id": "<source_id>", "part": "..." } ],
-#              "uncertainty": { "index": 2, "label": "..." }
-#          }
+#   asset (top of the file):
+#       gltf["asset"]["extras"]["hist"] = {
+#           "schema": 1, "addon_version": "2.4.1",
+#           "exported": "...", "blend_file": "..."
+#       }
+#   root (source library, stored once per file):
+#       gltf["extras"]["hist"] = {
+#           "sources": { "<source_id>": { title, type, date, toponym,
+#                        repository, inventory_nr, url, reliability,
+#                        description, notes } }     # empty fields omitted
+#       }
+#   node:
+#       node["extras"]["hist"] = {
+#           "refs": [ { "id": "<source_id>", "part": "..." } ],
+#           "uncertainty": { "index": 2, "label": "..." }
+#       }
 #
-# Each source is stored once per file; only sources referenced by the
-# exported objects are written.
+# Only sources referenced by the exported objects are written.
 # ---------------------------------------------------------------------------
 
 def _is_empty(value):
@@ -322,8 +330,20 @@ def build_hist_node_extras(obj):
         hist["uncertainty"] = uncertainty
     return {EXTRAS_NS: hist} if hist else {}
 
+def build_asset_hist_extras():
+    """General file information. Goes into asset.extras, i.e. the top of the file."""
+    hist = {
+        "schema":        HIST_SCHEMA_VERSION,
+        "addon_version": ".".join(str(n) for n in bl_info["version"]),
+        "exported":      datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+    blend_name = os.path.basename(bpy.data.filepath)
+    if blend_name:
+        hist["blend_file"] = blend_name
+    return {EXTRAS_NS: hist}
+
 def build_root_hist_extras(objs, library):
-    """File-level provenance + each referenced source stored once."""
+    """Source library: each source referenced by the exported objects, stored once."""
     by_id = {s.source_id: s for s in library.sources}
     sources = {}
     for obj in objs:
@@ -334,30 +354,25 @@ def build_root_hist_extras(objs, library):
             src = by_id.get(sid)
             if src:
                 sources[sid] = source_record(src)
-
-    hist = {
-        "schema":        HIST_SCHEMA_VERSION,
-        "addon_version": ".".join(str(n) for n in bl_info["version"]),
-        "exported":      datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
-    }
-    blend_name = os.path.basename(bpy.data.filepath)
-    if blend_name:
-        hist["blend_file"] = blend_name
-    hist["sources"] = sources
-    return {EXTRAS_NS: hist}
+    return {EXTRAS_NS: {"sources": sources}}
 
 def build_export_payload(objs, library):
     """
-    Return (extras_by_name, root_extras).
+    Return (extras_by_name, file_extras).
       extras_by_name — { blender_object_name: node_extras_dict }
-      root_extras    — dict merged into gltf["extras"]
+      file_extras    — { "asset": dict merged into asset.extras,
+                         "root":  dict merged into the root extras }
     """
     extras_by_name = {}
     for obj in objs:
         extras = build_hist_node_extras(obj)
         if extras:
             extras_by_name[obj.name] = extras
-    return extras_by_name, build_root_hist_extras(objs, library)
+    file_extras = {
+        "asset": build_asset_hist_extras(),
+        "root":  build_root_hist_extras(objs, library),
+    }
+    return extras_by_name, file_extras
 
 # ---------------------------------------------------------------------------
 # Post-export injection — GLB (binary) and GLTF (plain JSON)
@@ -379,8 +394,11 @@ GLB_VERSION     = 2
 CHUNK_TYPE_JSON = 0x4E4F534A
 CHUNK_TYPE_BIN  = 0x004E4942
 
-def _patch_gltf(gltf, extras_by_name, root_extras):
-    """Merge extras into matching mesh nodes and the root. Returns nodes patched."""
+def _patch_gltf(gltf, extras_by_name, file_extras):
+    """
+    Merge extras into matching mesh nodes, asset.extras and the root extras.
+    Returns the number of nodes patched.
+    """
     injected = 0
     for node in gltf.get("nodes", []):
         if "mesh" not in node:
@@ -389,8 +407,14 @@ def _patch_gltf(gltf, extras_by_name, root_extras):
         if extras:
             node.setdefault("extras", {}).update(extras)
             injected += 1
-    if root_extras:
-        gltf.setdefault("extras", {}).update(root_extras)
+
+    if file_extras:
+        asset_extras = file_extras.get("asset")
+        if asset_extras:
+            gltf.setdefault("asset", {}).setdefault("extras", {}).update(asset_extras)
+        root_extras = file_extras.get("root")
+        if root_extras:
+            gltf.setdefault("extras", {}).update(root_extras)
     return injected
 
 # A JSON array consisting only of numbers, e.g. "[\n  0.0,\n  1.5,\n  -2\n]"
@@ -406,12 +430,12 @@ def _collapse_numeric_arrays(text):
         lambda m: "[" + re.sub(r"\s*,\s*", ", ", m.group(1)) + "]", text
     )
 
-def inject_extras_into_glb(filepath, extras_by_name, root_extras=None):
+def inject_extras_into_glb(filepath, extras_by_name, file_extras=None):
     """
     Inject extras into a GLB file by patching the JSON chunk.
     Preserves the BIN chunk (geometry/textures) exactly as-is.
     """
-    if not extras_by_name and not root_extras:
+    if not extras_by_name and not file_extras:
         return 0
 
     with open(filepath, "rb") as f:
@@ -426,9 +450,9 @@ def inject_extras_into_glb(filepath, extras_by_name, root_extras=None):
         raise ValueError("GLB chunk 0 is not JSON")
 
     gltf     = json.loads(data[20 : 20 + chunk0_len].decode("utf-8"))
-    injected = _patch_gltf(gltf, extras_by_name, root_extras)
+    injected = _patch_gltf(gltf, extras_by_name, file_extras)
 
-    if not injected and not root_extras:
+    if not injected and not file_extras:
         return 0
 
     # Re-serialise JSON chunk (compact: GLB is binary anyway)
@@ -446,34 +470,34 @@ def inject_extras_into_glb(filepath, extras_by_name, root_extras=None):
 
     return injected
 
-def inject_extras_into_gltf(filepath, extras_by_name, root_extras=None):
+def inject_extras_into_gltf(filepath, extras_by_name, file_extras=None):
     """
     Inject extras into a GLTF (plain JSON) file.
     Works for both GLTF_SEPARATE (.gltf + .bin) and GLTF_EMBEDDED.
     Only the .gltf file is modified; .bin and texture files are untouched.
     Output is indented, with numeric arrays collapsed onto one line.
     """
-    if not extras_by_name and not root_extras:
+    if not extras_by_name and not file_extras:
         return 0
 
     with open(filepath, "r", encoding="utf-8") as f:
         gltf = json.load(f)
 
-    injected = _patch_gltf(gltf, extras_by_name, root_extras)
+    injected = _patch_gltf(gltf, extras_by_name, file_extras)
 
-    if injected or root_extras:
+    if injected or file_extras:
         text = json.dumps(gltf, ensure_ascii=False, indent=2)
         with open(filepath, "w", encoding="utf-8") as f:
             f.write(_collapse_numeric_arrays(text))
 
     return injected
 
-def inject_extras_into_file(filepath, fmt, extras_by_name, root_extras=None):
+def inject_extras_into_file(filepath, fmt, extras_by_name, file_extras=None):
     """Route to the correct injector based on export format."""
     if fmt == "GLB":
-        return inject_extras_into_glb(filepath, extras_by_name, root_extras)
+        return inject_extras_into_glb(filepath, extras_by_name, file_extras)
     # GLTF_SEPARATE and GLTF_EMBEDDED both produce a plain .gltf JSON file
-    return inject_extras_into_gltf(filepath, extras_by_name, root_extras)
+    return inject_extras_into_gltf(filepath, extras_by_name, file_extras)
 
 # ---------------------------------------------------------------------------
 # Data model
@@ -1270,10 +1294,10 @@ class HIST_OT_BatchExport(Operator):
 
     def _inject(self, filepath, objs, library, settings):
         """Build extras for the exported objects and inject them into the file."""
-        extras_by_name, root_extras = build_export_payload(objs, library)
+        extras_by_name, file_extras = build_export_payload(objs, library)
         try:
             return inject_extras_into_file(
-                filepath, settings.file_format, extras_by_name, root_extras
+                filepath, settings.file_format, extras_by_name, file_extras
             )
         except Exception as e:
             self.report({"WARNING"}, f"Injection failed for '{filepath}': {e}")
