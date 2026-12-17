@@ -48,6 +48,21 @@ The add-on adds a panel to the 3D Viewport sidebar (N) → "Sources" tab.
 
 Export metadata is stored in the glTF `asset.extras.hist` object. Source references and notes are stored as custom `extras` on the exported nodes, matched by node name.
 
+## Data from other add-ons
+
+This add-on does not create or edit the following data. It only reads it from Blender custom properties at export and writes it to the file unchanged.
+
+| Data | Set by | Read from | Exported as |
+|---|---|---|---|
+| Uncertainty | Separate uncertainty add-on | Object properties `uncertainty_index`, `uncertainty_label` | `extras.hist.uncertainty.index` / `.label` on the object node |
+| Georeference | Blender GIS | Scene properties `SRID`, `crs x`, `crs y` | `asset.extras.hist.georeference.srid` / `.crs_x` / `.crs_y` |
+
+If a property is missing, that value is simply left out.
+
+### Georeference
+
+The scene properties are passed on unchanged. No CRS is assumed and no coordinates are transformed. If none of the three properties are present, there is no `georeference` block. If only some are present, the export reports a warning.
+
 ## Version
 
 Current version: 2.5.0
