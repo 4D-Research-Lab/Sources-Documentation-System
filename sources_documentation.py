@@ -3,17 +3,17 @@
 bl_info = {
     "name": "Historical Source Documentation",
     "author": "Tijm Lanjouw/Claude Sonnet 4.6",
-    "version": (2, 5, 0),
+    "version": (2, 5, 1),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar > Hist. Sources",
     "description": "Document historical sources for architectural reconstruction",
+    "doc_url": "https://github.com/4D-Research-Lab/Sources-Documentation-System",
     "category": "Object",
 }
 
-# Link to the GitHub repository of this add-on. It is written into every
-# exported file (asset.extras.hist.exporter_addon_url). Fill it in; if it is
-# left empty the field is simply omitted from the export.
-EXPORTER_ADDON_URL = ""
+# GitHub repository of this add-on. Written into every exported file
+# (asset.extras.hist.exporter_addon_url). If left empty the field is omitted.
+EXPORTER_ADDON_URL = "https://github.com/4D-Research-Lab/Sources-Documentation-System"
 
 import bpy
 import os
@@ -101,6 +101,9 @@ EXPORTABLE_TYPES = {"MESH", "CURVE", "SURFACE", "META", "FONT", "GREASEPENCIL"}
 
 # Namespace used in the glTF extras (asset, root and nodes)
 EXTRAS_NS = "hist"
+
+# Value of extras.hist.kind on the nodes that represent collections
+COLLECTION_KIND = "collection"
 
 # Version of the *data layout* of the "hist" extras (not the add-on version).
 # Increase it only when the structure changes in a way that breaks readers,
@@ -195,17 +198,46 @@ def filters_active(lib):
         lib.filter_reliability          != "ALL"
     )
 
-def collection_hierarchy(scene):
+def visible_collection_names(view_layer):
+    """
+    Names of the collections that are visible in the given view layer:
+    not excluded (Outliner checkbox), not hidden (eye icon), not disabled in
+    viewports (monitor icon), and with no hidden/excluded parent.
+    """
+    names = set()
+
+    def walk(layer_coll, parent_visible):
+        for child in layer_coll.children:
+            visible = (
+                parent_visible
+                and not child.exclude
+                and not child.hide_viewport
+                and not child.collection.hide_viewport
+            )
+            if visible:
+                names.add(child.collection.name)
+            walk(child, visible)
+
+    walk(view_layer.layer_collection, True)
+    return names
+
+def collection_hierarchy(scene, view_layer=None):
     """
     Depth-first list of (collection, depth) for every collection reachable from
     the scene's master collection. Each collection appears once, directly
     below its (first) parent, so the list mirrors the Outliner.
+
+    If a view layer is given, only visible collections are returned (see
+    visible_collection_names); otherwise all collections are returned.
     """
+    visible = visible_collection_names(view_layer) if view_layer is not None else None
     result, seen = [], set()
 
     def walk(coll, depth):
         for child in coll.children:
             if child.name in seen:
+                continue
+            if visible is not None and child.name not in visible:
                 continue
             seen.add(child.name)
             result.append((child, depth))
@@ -307,7 +339,7 @@ def _import_rows_into_library(lib, rows, skip_duplicates):
 #           "schema": 1,
 #           "creator": "...", "organisation": "...",
 #           "exported": "...", "blend_file": "...",
-#           "exporter_addon_name": "...", "exporter_addon_version": "2.5.0",
+#           "exporter_addon_name": "...", "exporter_addon_version": "2.5.1",
 #           "exporter_addon_url": "https://github.com/..."
 #       }                                     # empty values are omitted
 #   root (source library, stored once per file):
@@ -316,11 +348,13 @@ def _import_rows_into_library(lib, rows, skip_duplicates):
 #                        repository, inventory_nr, url, reliability,
 #                        description, notes } }
 #       }
-#   node:
+#   object node:
 #       node["extras"]["hist"] = {
 #           "refs": [ { "id": "<source_id>", "part": "..." } ],
 #           "uncertainty": { "index": 2, "label": "..." }
 #       }
+#   collection node (first entries of "nodes", highest collections first):
+#       node["extras"]["hist"] = { "kind": "collection" }
 #
 # Only sources referenced by the exported objects are written.
 # ---------------------------------------------------------------------------
@@ -429,8 +463,10 @@ def build_export_payload(objs, library, settings):
 # After Blender has written the file, this add-on patches the glTF JSON:
 #   1. node extras (references + uncertainty) on mesh nodes, matched by name
 #   2. asset.extras and root extras
-#   3. the collection hierarchy: one empty node per used collection, with the
-#      exported object nodes moved underneath it
+#   3. the collection hierarchy: one empty node per used collection, tagged
+#      extras.hist.kind = "collection", written at the START of "nodes"
+#      (highest collections first), with the exported object nodes moved
+#      underneath them
 #
 # GLB format (little-endian):
 #   12 bytes — file header  (magic 0x46546C67, version 2, total length)
@@ -445,11 +481,46 @@ GLB_VERSION     = 2
 CHUNK_TYPE_JSON = 0x4E4F534A
 CHUNK_TYPE_BIN  = 0x004E4942
 
+_NODE_POINTER = re.compile(r"^/nodes/(\d+)")
+
+def _shift_node_indices(gltf, offset):
+    """
+    Add `offset` to every node index stored in the file. Needed because the
+    collection nodes are inserted at the front of the "nodes" array.
+    Covers node children, scene roots, skins and animation targets.
+    """
+    for node in gltf.get("nodes", []):
+        if "children" in node:
+            node["children"] = [c + offset for c in node["children"]]
+
+    for scene in gltf.get("scenes", []):
+        if "nodes" in scene:
+            scene["nodes"] = [n + offset for n in scene["nodes"]]
+
+    for skin in gltf.get("skins", []):
+        if "joints" in skin:
+            skin["joints"] = [j + offset for j in skin["joints"]]
+        if "skeleton" in skin:
+            skin["skeleton"] += offset
+
+    for anim in gltf.get("animations", []):
+        for channel in anim.get("channels", []):
+            target = channel.get("target", {})
+            if "node" in target:
+                target["node"] += offset
+            pointer_ext = target.get("extensions", {}).get("KHR_animation_pointer")
+            if pointer_ext and isinstance(pointer_ext.get("pointer"), str):
+                pointer_ext["pointer"] = _NODE_POINTER.sub(
+                    lambda m: f"/nodes/{int(m.group(1)) + offset}", pointer_ext["pointer"]
+                )
+
 def _apply_collection_tree(gltf, tree):
     """
-    Create an empty node (identity transform) for every collection in `tree` and
-    move the matching root-level object nodes underneath. Object nodes that are
-    already children of another node (Blender parenting) are left where they are.
+    Create an empty node (identity transform, tagged as collection) for every
+    collection in `tree`, put these nodes at the start of the "nodes" array
+    (top-level collections first, then the next level, and so on) and move the
+    matching root-level object nodes underneath them. Object nodes that are
+    already children of another node (Blender parenting) stay where they are.
     Returns the number of collection nodes created.
     """
     scenes = gltf.get("scenes")
@@ -461,34 +532,53 @@ def _apply_collection_tree(gltf, tree):
     scene_roots = list(scene.get("nodes", []))
     root_set    = set(scene_roots)
 
-    index_by_name = {}                      # computed before any collection node is added
+    index_by_name = {}
     for i, node in enumerate(nodes):
         index_by_name.setdefault(node.get("name", ""), i)
 
-    moved   = set()
-    created = [0]
+    moved = set()
 
-    def make(branch):
-        children = []
-        for sub in branch["children"]:
-            idx = make(sub)
-            if idx is not None:
-                children.append(idx)
+    def resolve(branch):
+        subs = [r for r in (resolve(s) for s in branch["children"]) if r]
+        objects = []
         for object_name in branch["objects"]:
             idx = index_by_name.get(object_name)
             if idx is not None and idx in root_set and idx not in moved:
                 moved.add(idx)
-                children.append(idx)
-        if not children:
+                objects.append(idx)
+        if not subs and not objects:
             return None
-        nodes.append({"name": branch["name"], "children": children})
-        created[0] += 1
-        return len(nodes) - 1
+        return {"name": branch["name"], "subs": subs, "objects": objects}
 
-    new_roots = [i for i in (make(branch) for branch in tree) if i is not None]
-    if new_roots:
-        scene["nodes"] = new_roots + [i for i in scene_roots if i not in moved]
-    return created[0]
+    resolved = [r for r in (resolve(b) for b in tree) if r]
+    if not resolved:
+        return 0
+
+    # Breadth-first order: all top-level collections, then their children, ...
+    order = []
+    queue = list(resolved)
+    while queue:
+        branch = queue.pop(0)
+        branch["index"] = len(order)
+        order.append(branch)
+        queue.extend(branch["subs"])
+    offset = len(order)
+
+    collection_nodes = []
+    for branch in order:
+        children = [s["index"] for s in branch["subs"]] + [offset + i for i in branch["objects"]]
+        collection_nodes.append({
+            "name":     branch["name"],
+            "children": children,
+            "extras":   {EXTRAS_NS: {"kind": COLLECTION_KIND}},
+        })
+
+    remaining_roots = [i for i in scene_roots if i not in moved]
+
+    _shift_node_indices(gltf, offset)
+    gltf["nodes"] = collection_nodes + nodes
+    scene["nodes"] = [b["index"] for b in resolved] + [i + offset for i in remaining_roots]
+    return len(order)
 
 def _patch_gltf(gltf, extras_by_name, file_extras, collection_tree):
     """
@@ -736,10 +826,10 @@ _COLLECTION_DEPTHS = {}
 
 class HIST_UL_CollectionList(UIList):
     """
-    Lists the scene's collections in Outliner order (children indented below
-    their parent), each with a checkbox. The underlying data is bpy.data.collections;
-    filter_items hides collections that are not part of the current scene and
-    reorders the rest depth-first.
+    Lists the VISIBLE collections of the scene in Outliner order (children
+    indented below their parent), each with a checkbox. The underlying data is
+    bpy.data.collections; filter_items hides every collection that is not
+    visible in the current view layer and reorders the rest depth-first.
     """
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname):
         depth = _COLLECTION_DEPTHS.get(item.name, 0)
@@ -757,7 +847,7 @@ class HIST_UL_CollectionList(UIList):
         _COLLECTION_DEPTHS.clear()
         flags = [0] * len(items)
         order = []                      # original indices in display order
-        for coll, depth in collection_hierarchy(context.scene):
+        for coll, depth in collection_hierarchy(context.scene, context.view_layer):
             idx = index_by_name.get(coll.name)
             if idx is None:
                 continue
@@ -1166,13 +1256,18 @@ class HIST_OT_BrowseExportDir(Operator):
 class HIST_OT_SelectExportCollections(Operator):
     bl_idname      = "hist.select_export_collections"
     bl_label       = "Select Export Collections"
-    bl_description = "Tick or untick all collections in the export list"
+    bl_description = ("Select All: tick all visible collections. "
+                      "Select None: untick every collection, including hidden ones")
 
     action: EnumProperty(items=[("ALL", "All", ""), ("NONE", "None", "")], default="ALL")
 
     def execute(self, context):
-        for coll, _depth in collection_hierarchy(context.scene):
-            coll.hist_export_select = (self.action == "ALL")
+        if self.action == "ALL":
+            for coll, _depth in collection_hierarchy(context.scene, context.view_layer):
+                coll.hist_export_select = True
+        else:
+            for coll, _depth in collection_hierarchy(context.scene):
+                coll.hist_export_select = False
         return {"FINISHED"}
 
 # ---------------------------------------------------------------------------
@@ -1242,6 +1337,7 @@ class HIST_OT_ExportReport(Operator):
 #   - Selected Collections: the selected collection is the top node, followed by
 #     its nested collections that contain exported objects.
 #   - Selected Objects: the chain of collections leading to the selected objects.
+# Only visible objects and visible collections are exported.
 # ---------------------------------------------------------------------------
 
 def _gltf_exporter_has_property(prop_name):
@@ -1288,8 +1384,8 @@ class HIST_OT_BatchExport(Operator):
                 jobs = [("selection", self._single_stem(settings), objs, scene_roots)]
             return jobs
 
-        # --- Collections ---
-        colls = [c for c, _d in collection_hierarchy(context.scene) if c.hist_export_select]
+        # --- Collections (only visible ones can be ticked / are exported) ---
+        colls = [c for c, _d in collection_hierarchy(context.scene, vl) if c.hist_export_select]
         if not colls:
             return jobs
 
@@ -1654,7 +1750,10 @@ class HIST_PT_ExportPanel(Panel):
 
         if s.export_target == "COLLECTIONS":
             box = layout.box()
-            n_ticked = sum(1 for c, _d in collection_hierarchy(context.scene) if c.hist_export_select)
+            n_ticked = sum(
+                1 for c, _d in collection_hierarchy(context.scene, context.view_layer)
+                if c.hist_export_select
+            )
             box.label(text=f"Tick the collections to export ({n_ticked} selected)",
                       icon="OUTLINER_COLLECTION")
             box.template_list("HIST_UL_CollectionList", "", bpy.data, "collections",
@@ -1662,7 +1761,8 @@ class HIST_PT_ExportPanel(Panel):
             row = box.row(align=True)
             row.operator("hist.select_export_collections", text="Select All").action = "ALL"
             row.operator("hist.select_export_collections", text="Select None").action = "NONE"
-            box.label(text="Nested collections and their objects are included.", icon="INFO")
+            box.label(text="Only visible collections are listed.", icon="INFO")
+            box.label(text="Nested collections and their objects are included.")
         else:
             layout.label(text=f"{len(context.selected_objects)} object(s) selected", icon="RESTRICT_SELECT_OFF")
 
